@@ -101,6 +101,10 @@ Build the music index once, then run the workflow. The runner automatically disc
 
 Use `--brief-file` for a longer brief, `--constraint` more than once for editorial constraints, and `--project-id` to choose an explicit output directory. Project identifiers are immutable: use a new identifier for a new run instead of reusing a completed project.
 
+Every run also writes a LangGraph checkpoint. If a stage is blocked (for example by a transient provider error), rerun the same command with the same argument plus `--resume` to continue from that checkpoint: completed stages are skipped and retried stages record new task attempts. Reusing a project id without `--resume` is rejected.
+
+When the reviewer returns `passed=false`, DirectorX maps issue timestamps back to beats, adds the review feedback to just those beats' visual intent, and takes one more grounding -> editor -> render -> review pass. Control this with `--max-revisions` (default 1; use 0 to disable). The inputs and outputs of a revision are kept under `artifacts/<project>/revisions/`; when the revised cut passes, its files are copied back to the canonical top-level names and the first cut is archived under `revisions/00-original/`.
+
 ## Outputs
 
 For a project named `example`, the workflow writes the following durable artifacts:
@@ -116,8 +120,11 @@ artifacts/
       *.wav
     grounding.json
     sound-plan.json
+    timeline.json
     final.mp4
+    subtitles.srt
     review.json
+    revisions/
 ```
 
 The searchable footage cache lives under `.video-index/` and contains `index.json`, `search.sqlite3`, keyframes, and model checkpoints for each source filename. Coordination records and LangGraph checkpoints are stored separately so the manifests remain easy to inspect or move.
@@ -125,6 +132,8 @@ The searchable footage cache lives under `.video-index/` and contains `index.jso
 ## Configuration
 
 `config.toml` is the single configuration entry point. The sections cover paths, shot detection and scene grouping, transcription, text and visual embeddings, VLM/LLM providers, Edge TTS, grounding sampling, music analysis, review frame limits, render dimensions, and target duration. The default render is 1920x1080 at 30 FPS; set `render.aspect` to `portrait` or `square` when needed.
+
+Leave `[tts] voice` unset to let NarrationAgent pick from the built-in zh-CN and en-US voice catalogs; set `voice` (and optionally `rate`) to pin a specific Edge voice, which also works for other languages. Burned-in subtitles use the first installed family in `render.subtitle_font_fallbacks`; set `render.subtitle_font` to force one. `directorx.cli.check` reports when no usable CJK subtitle font is installed.
 
 Transcription with `provider = "auto"` tries the configured sidecar subtitle, then an embedded text track, then faster-whisper. Scene grouping uses local CLIP similarity; semantic search combines SQLite FTS5 with dense-vector reranking. Music indexing samples each track once, so refresh `music-index.json` after changing the library. The CLAP checkpoint is downloaded to the normal Hugging Face cache and is not copied into the repository.
 

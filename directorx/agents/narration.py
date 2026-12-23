@@ -71,6 +71,7 @@ class NarrationAgent:
         min_voice_coverage: float = 0.0,
         max_voice_coverage: float = float("inf"),
         breathing_room_s: float = 0.35,
+        auto_voice: bool = True,
     ) -> None:
         if max_parallel <= 0:
             raise ValueError("max_parallel must be positive")
@@ -83,6 +84,7 @@ class NarrationAgent:
         self.min_voice_coverage = min_voice_coverage
         self.max_voice_coverage = max_voice_coverage
         self.breathing_room_s = breathing_room_s
+        self.auto_voice = auto_voice
 
     async def run(
         self, storyboard: Storyboard, audio_dir: Path
@@ -102,7 +104,7 @@ class NarrationAgent:
 
         audio_dir.mkdir(parents=True, exist_ok=True)
         semaphore = asyncio.Semaphore(self.max_parallel)
-        delivery = self._select_delivery(storyboard)
+        delivery = self._select_delivery(storyboard) if self.auto_voice else None
         tts = self.tts
         if delivery is not None:
             configure = getattr(self.tts, "configure", None)

@@ -405,3 +405,26 @@ def test_ffmpeg_renderer_produces_video_with_target_duration(tmp_path: Path) -> 
         text=True,
     )
     assert float(probe.stdout.strip()) == pytest.approx(1, abs=0.15)
+
+
+def test_ffmpeg_renderer_uses_the_configured_subtitle_font(tmp_path: Path) -> None:
+    task, *_ = _inputs(tmp_path)
+    grounding = GroundingManifest.model_validate_json(
+        task.input_artifacts[0].path.read_text()
+    )
+    narration = NarrationManifest.model_validate_json(
+        task.input_artifacts[1].path.read_text()
+    )
+    sound = SoundPlan.model_validate_json(task.input_artifacts[2].path.read_text())
+    plan = RenderAgent._build_plan(grounding, narration, sound, tmp_path / "final.mp4")
+    plan = plan.model_copy(update={"subtitle_path": tmp_path / "subtitles.srt"})
+
+    command = " ".join(FFmpegRenderer(subtitle_font="Noto Sans CJK SC").command(plan))
+
+    assert "FontName=Noto Sans CJK SC,FontSize=22" in command
+    assert "Hiragino Sans GB" not in command
+
+
+def test_ffmpeg_renderer_rejects_a_font_family_with_filter_separators() -> None:
+    with pytest.raises(ValueError, match="subtitle_font"):
+        FFmpegRenderer(subtitle_font="Noto Sans CJK SC,FontSize=99")

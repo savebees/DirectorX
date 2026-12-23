@@ -31,6 +31,7 @@ from directorx.indexing import (
     VisualSceneGrouper,
 )
 from directorx.rendering.ffmpeg import FFmpegRenderer
+from directorx.rendering.fonts import choose_subtitle_font
 from directorx.services.grounding import (
     FFmpegGroundingFrameExtractor,
     OpenAICompatibleGroundingModel,
@@ -93,6 +94,14 @@ def create_director(
         artifacts_dir=artifacts_dir,
     )
     render_width, render_height = config.render.dimensions
+    subtitle_font = (
+        choose_subtitle_font(
+            config.render.subtitle_font,
+            config.render.subtitle_font_fallbacks,
+        )
+        or config.render.subtitle_font
+        or config.render.subtitle_font_fallbacks[0]
+    )
     return DirectorAgent(
         runtime,
         FootageAnalystAgent(
@@ -118,6 +127,7 @@ def create_director(
                 height=render_height,
                 fps=config.render.fps,
                 video_codec=config.render.video_codec,
+                subtitle_font=subtitle_font,
             ),
             artifacts_dir=artifacts_dir,
             width=render_width,
@@ -132,10 +142,13 @@ def create_narration_agent(config: AppConfig) -> NarrationAgent:
     return NarrationAgent(
         EdgeSpeechTTS(
             language=config.tts.language,
+            voice=config.tts.voice or "zh-CN-XiaoxiaoNeural",
+            rate=config.tts.rate or 185,
         ),
         min_voice_coverage=config.edit.min_voice_coverage,
         max_voice_coverage=config.edit.max_voice_coverage,
         breathing_room_s=config.edit.breathing_room_s,
+        auto_voice=config.tts.voice is None,
     )
 
 

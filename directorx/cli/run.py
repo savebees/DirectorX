@@ -38,6 +38,7 @@ async def _run(args: argparse.Namespace) -> None:
         constraints=args.constraint,
         target_duration_s=args.target_duration,
         music_index_path=music_index,
+        resume=args.resume,
     )
     print(f"PROJECT_ID={state['project_id']}")
     print(f"CURRENT_STAGE={state.get('current_stage', '')}")
@@ -58,6 +59,11 @@ def parser() -> argparse.ArgumentParser:
     brief.add_argument("--brief")
     brief.add_argument("--brief-file", type=Path)
     value.add_argument("--project-id")
+    value.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue the interrupted project from its LangGraph checkpoint",
+    )
     value.add_argument("--constraint", action="append", default=[])
     value.add_argument("--target-duration", type=float, default=60.0)
     value.add_argument("--music-index", type=Path)
@@ -69,8 +75,11 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument(
         "--max-revisions",
         type=int,
-        default=0,
-        help="Reserved for review revision routing; currently only 0 is supported",
+        default=1,
+        help=(
+            "Maximum review-driven revision rounds for the flagged beats "
+            "(default: 1; use 0 to disable)"
+        ),
     )
     return value
 

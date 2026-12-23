@@ -16,11 +16,19 @@ class FFmpegRenderer:
         height: int = 720,
         fps: int = 30,
         video_codec: str = "libx264",
+        subtitle_font: str = "Hiragino Sans GB",
     ) -> None:
+        if not subtitle_font.strip():
+            raise ValueError("subtitle_font must not be empty")
+        if any(character in subtitle_font for character in ",\\'\n\r"):
+            raise ValueError(
+                "subtitle_font must be a single font family without commas"
+            )
         self.width = width
         self.height = height
         self.fps = fps
         self.video_codec = video_codec
+        self.subtitle_font = subtitle_font.strip()
 
     async def render(self, plan: RenderPlan) -> Path:
         plan.output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,7 +90,9 @@ class FFmpegRenderer:
             filters.append(
                 "[vout]subtitles=filename='"
                 + subtitle_file
-                + "':force_style='FontName=Hiragino Sans GB,FontSize=22,"
+                + "':force_style='FontName="
+                + self.subtitle_font
+                + ",FontSize=22,"
                 "Outline=2,Shadow=0,Alignment=2,MarginV=55'[vsub]"
             )
             video_map = "[vsub]"

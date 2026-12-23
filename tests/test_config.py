@@ -16,8 +16,8 @@ def test_project_config_loads_from_one_entrypoint() -> None:
     assert config.scene_grouping.similarity_threshold == 0.8
     assert config.scene_grouping.max_scene_duration_s == 15.0
     assert config.llm.screenwriter_model == "deepseek-ai/DeepSeek-V3.2"
-    assert config.llm.api_key_env == "SILICONFLOW_API_KEY"
-    assert config.vlm.api_key_env == "SILICONFLOW_API_KEY"
+    assert config.llm.api_key_env == "LLM_API_KEY"
+    assert config.vlm.api_key_env == "VLM_API_KEY"
     assert config.transcription.provider == "auto"
     assert config.grounding.candidate_limit == 4
     assert config.grounding.coarse_fps == 1
@@ -30,8 +30,16 @@ def test_project_config_loads_from_one_entrypoint() -> None:
 
     narration = create_narration_agent(config)
     assert isinstance(narration.tts, EdgeSpeechTTS)
-    assert config.tts.model_dump() == {"provider": "edge", "language": "zh-CN"}
+    assert config.tts.model_dump() == {
+        "provider": "edge",
+        "language": "zh-CN",
+        "voice": None,
+        "rate": None,
+    }
+    assert narration.auto_voice is True
     assert len(narration.tts.voice_profiles()) == 5
+    assert config.render.subtitle_font is None
+    assert "Hiragino Sans GB" in config.render.subtitle_font_fallbacks
 
     sound = create_sound_agent(config)
     assert isinstance(sound.music_library, DirectoryMusicLibrary)

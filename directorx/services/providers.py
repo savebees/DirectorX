@@ -1321,6 +1321,47 @@ class EdgeSpeechTTS:
             base_pitch_hz=4,
         ),
     )
+    _EN_US_PROFILES = (
+        VoiceProfile(
+            voice_id="en-US-AriaNeural",
+            display_name="Aria",
+            traits=["warm", "professional", "neutral", "narrative"],
+            base_rate=175,
+            base_pitch_hz=0,
+        ),
+        VoiceProfile(
+            voice_id="en-US-GuyNeural",
+            display_name="Guy",
+            traits=["serious", "reliable", "professional", "documentary"],
+            base_rate=170,
+            base_pitch_hz=-6,
+        ),
+        VoiceProfile(
+            voice_id="en-US-JennyNeural",
+            display_name="Jenny",
+            traits=["warm", "gentle", "emotional", "hopeful"],
+            base_rate=175,
+            base_pitch_hz=0,
+        ),
+        VoiceProfile(
+            voice_id="en-US-DavisNeural",
+            display_name="Davis",
+            traits=["action", "intense", "epic", "passionate"],
+            base_rate=170,
+            base_pitch_hz=-3,
+        ),
+        VoiceProfile(
+            voice_id="en-US-AnaNeural",
+            display_name="Ana",
+            traits=["youthful", "adventure", "lively", "playful"],
+            base_rate=180,
+            base_pitch_hz=4,
+        ),
+    )
+    _VOICE_CATALOGS = {
+        "zh-CN": _ZH_CN_PROFILES,
+        "en-US": _EN_US_PROFILES,
+    }
 
     def __init__(
         self,
@@ -1349,9 +1390,13 @@ class EdgeSpeechTTS:
         self.retry_delay_s = retry_delay_s
 
     def voice_profiles(self) -> list[VoiceProfile]:
-        if self.language != "zh-CN":
-            raise ValueError(f"No automatic Edge voice catalog for {self.language}")
-        return [profile.model_copy(deep=True) for profile in self._ZH_CN_PROFILES]
+        catalog = self._VOICE_CATALOGS.get(self.language)
+        if catalog is None:
+            raise ValueError(
+                "No automatic Edge voice catalog for "
+                f"{self.language}; set [tts] voice to choose a voice explicitly"
+            )
+        return [profile.model_copy(deep=True) for profile in catalog]
 
     def configure(self, delivery: NarrationDelivery) -> EdgeSpeechTTS:
         delivery = NarrationDelivery.model_validate(delivery)

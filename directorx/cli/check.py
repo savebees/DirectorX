@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 
 from directorx.config import AppConfig
+from directorx.rendering.fonts import choose_subtitle_font
 
 REQUIRED_PACKAGES = {
     "pydantic": "pydantic",
@@ -69,6 +70,16 @@ def _check(args: argparse.Namespace) -> int:
         if not os.environ.get(env_name):
             failures.append(f"missing API key environment variable: {env_name}")
 
+    subtitle_font = choose_subtitle_font(
+        config.render.subtitle_font,
+        config.render.subtitle_font_fallbacks,
+    )
+    if subtitle_font is None:
+        failures.append(
+            "no installed CJK subtitle font; install fonts-noto-cjk "
+            "or set render.subtitle_font"
+        )
+
     music_index = args.music_index
     if music_index is None:
         music_index = config.resolve(config.paths.artifacts_dir) / "music-index.json"
@@ -76,6 +87,7 @@ def _check(args: argparse.Namespace) -> int:
         failures.append(f"music index does not exist: {music_index.resolve()}")
 
     print(f"VIDEO={video}")
+    print(f"SUBTITLE_FONT={subtitle_font or '(none)'}")
     print(f"MUSIC_FILES={len(music_files)}")
     print(f"MUSIC_INDEX={music_index.resolve()}")
     if failures:

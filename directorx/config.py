@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from directorx.rendering.fonts import SUBTITLE_FONT_FALLBACKS
+
 
 class PathsConfig(BaseModel):
     cache_dir: Path
@@ -89,6 +91,8 @@ class LLMConfig(BaseModel):
 class TTSConfig(BaseModel):
     provider: Literal["edge"]
     language: str = "zh-CN"
+    voice: str | None = None
+    rate: int | None = Field(default=None, gt=0)
 
 
 class GroundingConfig(BaseModel):
@@ -120,6 +124,11 @@ class RenderConfig(BaseModel):
     aspect: Literal["portrait", "landscape", "square"]
     fps: int = Field(gt=0)
     video_codec: str
+    subtitle_font: str | None = None
+    subtitle_font_fallbacks: list[str] = Field(
+        default_factory=lambda: list(SUBTITLE_FONT_FALLBACKS),
+        min_length=1,
+    )
 
     @property
     def dimensions(self) -> tuple[int, int]:

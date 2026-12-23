@@ -33,7 +33,7 @@ hashing_dimension = 256
 provider = "openai-compatible"
 model = "Qwen/Qwen3-VL-8B-Instruct"
 base_url = "https://api.siliconflow.cn/v1"
-api_key_env = "SILICONFLOW_API_KEY"
+api_key_env = "VLM_API_KEY"
 workers = 2
 timeout_s = 180.0
 retries = 3
@@ -46,7 +46,7 @@ structured_output_mode = "json_object"
 [llm]
 provider = "openai-compatible"
 base_url = "https://api.siliconflow.cn/v1"
-api_key_env = "SILICONFLOW_API_KEY"
+api_key_env = "LLM_API_KEY"
 screenwriter_model = "deepseek-ai/DeepSeek-V3.2"
 screenwriter_max_tokens = 4000
 scene_tagger_model = "deepseek-ai/DeepSeek-V3.2"
@@ -64,6 +64,10 @@ screenwriter_fallback_structured_output_mode = "json_object"
 [tts]
 provider = "edge"
 language = "zh-CN"
+# Optional: pin an Edge voice and its words-per-minute-like rate. When voice
+# is omitted, NarrationAgent picks a matching voice from a per-language catalog.
+# voice = "zh-CN-XiaoxiaoNeural"
+# rate = 185
 
 [grounding]
 candidate_limit = 4
@@ -91,6 +95,18 @@ enabled = true
 aspect = "landscape"
 fps = 30
 video_codec = "libx264"
+# When omitted, the first available family in subtitle_font_fallbacks is used.
+# subtitle_font = "Noto Sans CJK SC"
+subtitle_font_fallbacks = [
+    "Hiragino Sans GB",
+    "PingFang SC",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "WenQuanYi Zen Hei",
+    "Microsoft YaHei",
+    "SimHei",
+]
 
 [edit]
 target_duration_s = 60.0

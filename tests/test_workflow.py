@@ -184,3 +184,184 @@ def test_workflow_rejects_mismatched_project_memory(tmp_path: Path) -> None:
         asyncio.run(
             workflow.run(project_id="second", video_path=video, brief="second brief")
         )
+
+
+def test_resume_continues_from_the_blocked_stage_and_skips_finished_work(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    director = FakeDirector(tmp_path / "coordination", blocked_stage="grounding")
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+    first = asyncio.run(
+        workflow.run(
+            project_id="workflow-resume",
+            video_path=video,
+            brief="Make a concise story",
+            target_duration_s=4,
+        )
+    )
+
+    assert first["statuses"]["grounding"] == "blocked"
+    assert first["error"] == "grounding blocked"
+
+    director.blocked_stage = None
+    director.calls.clear()
+    resumed = asyncio.run(
+        workflow.run(
+            project_id="workflow-resume",
+            video_path=video,
+            brief="Make a concise story",
+            target_duration_s=4,
+            resume=True,
+        )
+    )
+
+    assert director.calls == ["grounding", "editor", "render", "review"]
+    assert resumed["review_passed"] is True
+    assert resumed["statuses"]["grounding"] == "completed"
+    assert resumed["statuses"]["review"] == "completed"
+    assert resumed.get("error") is None
+    assert resumed["run_attempt"] == 2
+
+
+def test_run_rejects_a_duplicate_project_until_resume_is_requested(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    workflow = DirectorWorkflow(
+        FakeDirector(tmp_path / "coordination"),
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+    asyncio.run(
+        workflow.run(
+            project_id="workflow-duplicate",
+            video_path=video,
+            brief="Make a concise story",
+        )
+    )
+
+    with pytest.raises(ValueError, match="resume=True"):
+        asyncio.run(
+            workflow.run(
+                project_id="workflow-duplicate",
+                video_path=video,
+                brief="Make a concise story",
+            )
+        )
+
+
+def test_resume_rejects_missing_or_finished_checkpoints(tmp_path: Path) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    workflow = DirectorWorkflow(
+        FakeDirector(tmp_path / "coordination"),
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+
+    with pytest.raises(ValueError, match="No checkpoint found"):
+        asyncio.run(
+            workflow.run(
+                project_id="workflow-no-checkpoint",
+                video_path=video,
+                brief="Make a concise story",
+                resume=True,
+            )
+        )
+
+    asyncio.run(
+        workflow.run(
+            project_id="workflow-no-checkpoint",
+            video_path=video,
+            brief="Make a concise story",
+        )
+    )
+    with pytest.raises(ValueError, match="already completed"):
+        asyncio.run(
+            workflow.run(
+                project_id="workflow-no-checkpoint",
+                video_path=video,
+                brief="Make a concise story",
+                resume=True,
+            )
+        )
+
+
+def test_resume_requires_the_original_target_duration(tmp_path: Path) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    director = FakeDirector(tmp_path / "coordination", blocked_stage="grounding")
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+    asyncio.run(
+        workflow.run(
+            project_id="workflow-resume-args",
+            video_path=video,
+            brief="Make a concise story",
+            target_duration_s=4,
+        )
+    )
+
+    with pytest.raises(ValueError, match="target duration"):
+        asyncio.run(
+            workflow.run(
+                project_id="workflow-resume-args",
+                video_path=video,
+                brief="Make a concise story",
+                target_duration_s=5,
+                resume=True,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "blocked_stage",
+    ["footage", "screenwriter", "narration", "sound", "editor", "render"],
+)
+def test_resume_recovers_after_a_blocked_stage_with_parallel_branches(
+    tmp_path: Path, blocked_stage: str
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    director = FakeDirector(tmp_path / "coordination", blocked_stage=blocked_stage)
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+    first = asyncio.run(
+        workflow.run(
+            project_id=f"resume-{blocked_stage}",
+            video_path=video,
+            brief="Make a concise story",
+            target_duration_s=4,
+        )
+    )
+    assert first["statuses"][blocked_stage] == "blocked"
+
+    director.blocked_stage = None
+    director.calls.clear()
+    resumed = asyncio.run(
+        workflow.run(
+            project_id=f"resume-{blocked_stage}",
+            video_path=video,
+            brief="Make a concise story",
+            target_duration_s=4,
+            resume=True,
+        )
+    )
+
+    assert blocked_stage in director.calls
+    assert resumed["statuses"]["review"] == "completed"
+    assert resumed["review_passed"] is True
+    assert resumed.get("error") is None

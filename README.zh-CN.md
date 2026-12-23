@@ -101,6 +101,10 @@ set +a
 
 较长的 brief 可以写入文件后使用 `--brief-file`；多个编辑要求可以重复传入 `--constraint`；用 `--project-id` 可以显式指定输出目录。项目 ID 对应不可覆盖的产物，因此重新生成时请使用新的 ID，不要复用已经完成的项目。
 
+每次运行也会写入 LangGraph 检查点。如果某个阶段被阻塞（例如临时性的服务请求失败），用相同参数重新执行命令并加上 `--resume`，即可从检查点继续：已完成阶段会被跳过，重试阶段会记录新的任务尝试。不加 `--resume` 复用项目 ID 会被拒绝。
+
+审核返回 `passed=false` 时，DirectorX 会按 issue 的时间戳映射回对应 beat，把这些审核反馈只加入受影响 beat 的视觉意图，再执行一轮 grounding -> editor -> render -> review。用 `--max-revisions` 控制轮数（默认 1，设为 0 即关闭）。每轮修订的输入和输出都保存在 `artifacts/<project>/revisions/` 下；修订版通过审核后，其产物会复制回顶层标准文件名，首版则归档到 `revisions/00-original/`。
+
 ## 输出文件
 
 以 `example` 为项目 ID 时，工作流会生成以下持久化产物：
@@ -116,8 +120,11 @@ artifacts/
       *.wav
     grounding.json
     sound-plan.json
+    timeline.json
     final.mp4
+    subtitles.srt
     review.json
+    revisions/
 ```
 
 素材搜索缓存位于 `.video-index/`，包含每个源文件对应的 `index.json`、`search.sqlite3`、关键帧和阶段检查点。协调记录与 LangGraph 检查点单独保存，因此生成的清单可以直接查看或迁移。
@@ -125,6 +132,8 @@ artifacts/
 ## 配置说明
 
 `config.toml` 是唯一配置入口，覆盖路径、镜头检测与场景合并、字幕/ASR、文本和视觉向量、VLM/LLM 服务、Edge TTS、画面定位采样、音乐分析、审核抽帧、渲染尺寸和目标时长。默认输出为 1920x1080、30 FPS；需要竖屏或方形视频时，将 `render.aspect` 改为 `portrait` 或 `square`。
+
+不设置 `[tts] voice` 时，NarrationAgent 会从内置的 zh-CN、en-US 声库中自动选择；设置 `voice`（以及可选的 `rate`）可直接固定某个 Edge 音色，其他语言也可用这种方式。烧录字幕使用 `render.subtitle_font_fallbacks` 中第一个已安装的字体；也可以设置 `render.subtitle_font` 强制指定。`directorx.cli.check` 会在没有可用中文（CJK）字幕字体时给出提示。
 
 `transcription.provider = "auto"` 时，系统依次尝试配置的外挂字幕、视频内嵌文本轨道和 faster-whisper。场景合并使用本地 CLIP 相似度；语义检索结合 SQLite FTS5 和稠密向量重排。音乐库变化后需要重新生成 `music-index.json`。CLAP 模型会下载到 Hugging Face 默认缓存目录，不会复制进仓库。
 

@@ -64,6 +64,25 @@ def test_edge_tts_formats_prosody_controls() -> None:
     assert tts._edge_volume() == "+5%"
 
 
+def test_edge_tts_offers_english_voice_profiles_and_rejects_unknown_languages() -> None:
+    english = EdgeSpeechTTS(language="en-US")
+
+    profiles = english.voice_profiles()
+
+    assert profiles
+    assert profiles[0].voice_id.startswith("en-US-")
+    assert any("neutral" in profile.traits for profile in profiles)
+    with pytest.raises(ValueError, match=r"set \[tts\] voice"):
+        EdgeSpeechTTS(language="fr-FR").voice_profiles()
+
+
+def test_edge_tts_keeps_a_manually_configured_voice_and_rate() -> None:
+    tts = EdgeSpeechTTS(voice="en-US-AriaNeural", rate=150, language="en-US")
+
+    assert tts.voice == "en-US-AriaNeural"
+    assert tts.rate == 150
+
+
 def test_edge_tts_configures_an_agent_selected_delivery() -> None:
     provider = EdgeSpeechTTS(language="zh-CN")
     delivery = NarrationDelivery(

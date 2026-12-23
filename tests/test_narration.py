@@ -229,6 +229,29 @@ def test_narration_agent_selects_and_records_voice_delivery(tmp_path: Path) -> N
     assert tts.delivery == manifest.delivery
 
 
+def test_narration_skips_automatic_voice_selection_when_voice_is_pinned(
+    tmp_path: Path,
+) -> None:
+    storyboard_path = _storyboard_artifact(tmp_path)
+    runtime = CoordinationRuntime(tmp_path / "coordination")
+    task = _task(storyboard_path, "narration-manual-voice")
+    runtime.delegate(AgentRole.DIRECTOR, task)
+    tts = AdaptiveFakeTTS()
+
+    result = asyncio.run(
+        NarrationAgent(tts, auto_voice=False).run_task(
+            task, runtime, tmp_path / "artifacts"
+        )
+    )
+    manifest = NarrationManifest.model_validate_json(
+        (tmp_path / "artifacts/narration/narration.json").read_text()
+    )
+
+    assert result.status == "completed"
+    assert tts.delivery is None
+    assert manifest.delivery is None
+
+
 def test_narration_persists_blocked_result_and_cleans_up_after_tts_failure(
     tmp_path: Path,
 ) -> None:

@@ -13,15 +13,20 @@ flowchart TD
     SG -->|blocked| J[Media Join]
     G --> J
     S --> J
-    J -->|Grounding + Sound completed| R[Render Agent]
+    J -->|Grounding + Sound completed| E[Editor Agent]
     J -->|either branch blocked| STOP4([STOP])
+    E -->|completed| R[Render Agent]
+    E -->|blocked| STOP5([STOP])
     R -->|completed| V[Review Agent]
-    R -->|blocked| STOP5([STOP])
-    V --> END([END])
+    R -->|blocked| STOP6([STOP])
+    V -->|passed| END([END])
+    V -->|failed with actionable issues and revision budget| REV[Revision Builder]
+    REV -->|flagged beats only| G
+    V -->|no budget or no actionable issues| STOP7([STOP])
 
     classDef agent fill:#e8f1ff,stroke:#356ae6,stroke-width:1px,color:#102a56
     classDef gate fill:#fff4d6,stroke:#b7791f,stroke-width:1px,color:#5b3a00
     classDef stop fill:#ffe7e7,stroke:#c53030,stroke-width:1px,color:#63171b
-    class F,SW,N,G,S,R,V agent
+    class F,SW,N,G,S,E,R,V,REV agent
     class NG,GG,SG,J gate
-    class STOP1,STOP2,STOP3,STOP4,STOP5 stop
+    class STOP1,STOP2,STOP3,STOP4,STOP5,STOP6,STOP7 stop
