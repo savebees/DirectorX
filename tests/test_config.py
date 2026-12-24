@@ -29,6 +29,7 @@ def test_project_config_loads_from_one_entrypoint() -> None:
     assert config.review.black_frame_min_duration_s == 0.2
     assert config.review.silence_noise_db == -50.0
     assert config.resolve(config.paths.artifacts_dir).name == "artifacts"
+    assert config.paths.media_dir == Path("media")
     assert config.render.dimensions == (1920, 1080)
 
     narration = create_narration_agent(config)

@@ -81,7 +81,7 @@ set +a
 
 ### Prepare and run
 
-Put a source video in `media/videos/` and music files in `media/music/`. Before the first run, adjust the transcription section in `config.toml`: the checked-in example points to a sample subtitle path, so set `subtitle_path` to an existing sidecar, choose `provider = "embedded"` or `"whisper"`, or use `provider = "none"` when no transcript is available.
+Put a source video in `media/videos/` (or import via the media library section below) and music files in `media/music/`. Before the first run, adjust the transcription section in `config.toml`: the checked-in example points to a sample subtitle path, so set `subtitle_path` to an existing sidecar, choose `provider = "embedded"` or `"whisper"`, or use `provider = "none"` when no transcript is available.
 
 Build the music index once, then run the workflow. The runner automatically discovers `artifacts/music-index.json` when `--music-index` is omitted:
 
@@ -138,6 +138,30 @@ The searchable footage cache lives under `.video-index/` and contains `index.jso
 Leave `[tts] voice` unset to let NarrationAgent pick from the built-in zh-CN and en-US voice catalogs; set `voice` (and optionally `rate`) to pin a specific Edge voice, which also works for other languages. Burned-in subtitles use the first installed family in `render.subtitle_font_fallbacks`; set `render.subtitle_font` to force one. `directorx.cli.check` reports when no usable CJK subtitle font is installed.
 
 Transcription with `provider = "auto"` tries the configured sidecar subtitle, then an embedded text track, then faster-whisper. Scene grouping uses local CLIP similarity; semantic search combines SQLite FTS5 with dense-vector reranking. Music indexing samples each track once, so refresh `music-index.json` after changing the library. The CLAP checkpoint is downloaded to the normal Hugging Face cache and is not copied into the repository.
+
+## Media library for professional editors
+
+DirectorX includes a media-management layer designed around how editors actually find, rate, and hand off footage. Several organization styles can be used together because they all feed the same catalog (`media/.directorx/media.sqlite3`) with full-text search over titles, tags, notes, subtitle/transcript terms, and scene metadata:
+
+- **Managed library** (`ingest --mode copy|move|link`): copies, moves, or hard-links camera media into a canonical `media/` tree. Name collisions are renamed instead of overwriting. `scan` discovers supported video, audio, and images already under the tree.
+- **Media link / reference bin** (`ingest --mode reference`): catalogs media on a NAS or field drive in place, like a Resolve Media Storage bin. Offline media stays searchable and can be relinked only to a file with the same SHA-256 fingerprint (`relink`; `--move` brings it back). Replacing media archives the old working copy in `trash/`.
+- **Folder schema + sidecars** (`schema`, or `scan --apply-schema`): JSON folder schema (`schema.json` / `folder.json` / `manifest.json` / `.directorx/folder.json`) adds folder-level tags, notes, and Zettelkasten-style templates such as `{"tag":"shoot/{parent}/{year}"}`. Per-media Markdown/JSON sidecars add tags/descriptions; matching `.srt`/`.vtt` files become searchable transcript metadata. Applying schemas is idempotent.
+- **Spreadsheet CSV / JSON table** (`import-csv`): bulk update title, tags, notes, and subtitles using asset id, in-library path, external path, or relative path under `--folder`; no proprietary spreadsheet format is required.
+- **Notes folder** (`import-notes`): editor shot notes in Markdown/text, including `harbor.md` or `Harbor | tags…` conventions, add tags and prose to search.
+- **Scene/subtitle annotation API + CLI** (`transcribe`, `scenes`, `yolo`): attach subtitle transcripts, external scene/object-detection metadata, or lightweight YOLO-style detections for picky visual searches.
+- **Selects / shot lists** (`selects create|export`): save picks by asset id, search query, or filters (kind/tag/folder/duration); `select:Title` tags sync back to assets; export picks as copied/hard-linked/symlinked folders plus a CSV manifest. Offline picks are reported, not silently omitted.
+
+Quick tour:
+
+```bash
+.venv/bin/python -m directorx.cli.media --library media scan
+.venv/bin/python -m directorx.cli.media --library media tag asset-00001 --add "hero, sunrise"
+.venv/bin/python -m directorx.cli.media --library media search sunrise
+.venv/bin/python -m directorx.cli.media --library media selects create "Morning picks" --kind selects --query sunrise
+.venv/bin/python -m directorx.cli.media --library media selects export collection-0001 exports/morning-picks --csv exports/morning-picks.csv
+```
+
+Add `--json` to most commands for automation. `--library` accepts any library root; when omitted, the configured `paths.media_dir` in `config.toml` is used. A project run that points at media inside this library refreshes the catalog automatically. The library is an indexing and organization layer, independent of the per-project `.video-index/` AI analysis cache.
 
 ## Standalone indexing
 

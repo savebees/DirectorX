@@ -13,6 +13,7 @@ class PathsConfig(BaseModel):
     cache_dir: Path
     music_dir: Path
     artifacts_dir: Path
+    media_dir: Path = Path("media")
 
 
 class IndexingConfig(BaseModel):

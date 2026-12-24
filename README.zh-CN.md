@@ -139,6 +139,30 @@ artifacts/
 
 `transcription.provider = "auto"` 时，系统依次尝试配置的外挂字幕、视频内嵌文本轨道和 faster-whisper。场景合并使用本地 CLIP 相似度；语义检索结合 SQLite FTS5 和稠密向量重排。音乐库变化后需要重新生成 `music-index.json`。CLAP 模型会下载到 Hugging Face 默认缓存目录，不会复制进仓库。
 
+## 面向专业剪辑师的素材库
+
+DirectorX 内置素材管理层，围绕剪辑师实际查找、标记和交付素材的方式设计。多种组织方式可以混用，因为最终都进入同一个目录数据库（`media/.directorx/media.sqlite3`），并支持在标题、标签、备注、字幕/转写词和场景元数据中全文检索：
+
+- **托管式素材库**（`ingest --mode copy|move|link`）：把相机素材复制、移动或硬链接进统一的 `media/` 目录树，重名时自动编号而不是覆盖。`scan` 扫描目录树中已有的视频、音频和图片。
+- **媒体链接 / 引用仓库**（`ingest --mode reference`）：像 Resolve 的 Media Storage 一样，原地登记 NAS 或外置盘素材而不移动。素材离线后仍可被搜索和加入 collection；`relink` 只会重新连接 SHA-256 指纹一致的素材（`--move` 可移回库内）。替换素材时，旧工作副本归档到 `trash/`。
+- **文件夹 Schema + 附属文件**（`schema` 或 `scan --apply-schema`）：`schema.json` / `folder.json` / `manifest.json` / `.directorx/folder.json` 可为文件夹批量加标签、备注以及 Zettelkasten 风格模板（如 `{"tag":"shoot/{parent}/{year}"}`）。与素材同名的 Markdown/JSON 附属文件提供标签和说明；同名 `.srt`/`.vtt` 会成为可检索的转写元数据。重复执行 schema 是幂等的。
+- **CSV / JSON 表批量导入**（`import-csv`）：按素材 id、库内路径、外部路径或 `--folder` 下的相对路径，批量更新标题、标签、备注和字幕，不依赖专有表格格式。
+- **备注文件夹**（`import-notes`）：导入深色/场记备注（Markdown/文本），支持 `harbor.md` 或 `Harbor | 标签…` 等写法。
+- **场景/字幕标注 API + CLI**（`transcribe`、`scenes`、`yolo`）：可附加字幕文本、外部场景/物体识别元数据，或轻量 YOLO 风格检测记录，用于更细的视觉检索。
+- **选片/镜头清单**（`selects create|export`）：按 asset id、搜索词或类型/标签/文件夹/时长筛选保存；`select:标题` 标签同步回素材；可导出为复制、硬链接或软链接文件夹及 CSV 清单。离线素材会被报告，不会静默遗漏。
+
+常用流程：
+
+```bash
+.venv/bin/python -m directorx.cli.media --library media scan
+.venv/bin/python -m directorx.cli.media --library media tag asset-00001 --add "hero, sunrise"
+.venv/bin/python -m directorx.cli.media --library media search sunrise
+.venv/bin/python -m directorx.cli.media --library media selects create "Morning picks" --kind selects --query sunrise
+.venv/bin/python -m directorx.cli.media --library media selects export collection-0001 exports/morning-picks --csv exports/morning-picks.csv
+```
+
+大多数命令支持 `--json`；省略 `--library` 时使用 `config.toml` 里的 `paths.media_dir`。项目运行指向该库内素材时会自动刷新目录。素材库负责索引与组织，独立于每个项目用于 AI 分析的 `.video-index/` 缓存。
+
 ## 单独建立素材索引
 
 如果只想检查场景切分或预热缓存，可以不运行完整剪辑流程：

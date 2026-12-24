@@ -6,6 +6,7 @@ from pathlib import Path
 
 from directorx.bootstrap import create_director
 from directorx.config import AppConfig
+from directorx.media import MediaLibrary
 from directorx.workflow import DirectorWorkflow
 
 
@@ -14,6 +15,12 @@ async def _run(args: argparse.Namespace) -> None:
     artifacts_dir = config.resolve(config.paths.artifacts_dir)
     project_id = args.project_id or args.video[0].stem
     project_artifacts_dir = artifacts_dir / project_id
+    if not args.resume and args.video:
+        inbound_library = config.resolve(config.paths.media_dir)
+        if inbound_library.is_dir() and args.video[0].resolve().is_relative_to(
+            inbound_library.resolve()
+        ):
+            MediaLibrary(inbound_library).scan()
     music_index = args.music_index
     if music_index is None and not args.resume:
         candidate = artifacts_dir / "music-index.json"

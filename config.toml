@@ -2,6 +2,7 @@
 cache_dir = ".video-index"
 music_dir = "media/music"
 artifacts_dir = "artifacts"
+media_dir = "media"
 
 [indexing]
 frame_workers = 4

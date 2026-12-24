@@ -60,3 +60,62 @@ def test_check_cli_accepts_repeated_video_paths() -> None:
     args = parser.parse_args(["--video", "one.mp4", "--video", "two.mp4"])
 
     assert args.video == [Path("one.mp4"), Path("two.mp4")]
+
+
+def test_run_cli_refreshes_media_library_before_single_source_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from directorx.cli import run as run_cli
+    from directorx.media import MediaLibrary
+
+    media_root = tmp_path / "workspace" / "media"
+    MediaLibrary(media_root)
+    video = media_root / "videos" / "take.mp4"
+    video.write_bytes(b"not-probed-during-catalog-refresh")
+    config_path = tmp_path / "workspace" / "config.toml"
+    config_text = Path("config.toml").read_text(encoding="utf-8")
+    config_path.write_text(config_text, encoding="utf-8")
+    # Avoid ffprobe on the placeholder binary in this orchestration test.
+    processed: list[Path] = []
+
+    def stub_add(self, path, **kwargs):
+        processed.append(Path(path))
+        return None
+
+    monkeypatch.setattr(MediaLibrary, "_index_file", stub_add)
+    captured: dict[str, object] = {}
+
+    class FakeWorkflow:
+        def __init__(self, director, **kwargs):
+            captured["kwargs"] = kwargs
+
+        async def run(self, **kwargs):
+            captured["run"] = kwargs
+            return {
+                "project_id": "catalog-project",
+                "statuses": {"review": "completed"},
+                "artifacts": {},
+            }
+
+    monkeypatch.setattr(run_cli, "create_director", lambda *a, **kw: object())
+    monkeypatch.setattr(run_cli, "DirectorWorkflow", FakeWorkflow)
+    args = run_cli.parser().parse_args(
+        [
+            "--config",
+            str(config_path),
+            "--project-id",
+            "catalog-project",
+            "--video",
+            str(video),
+            "--brief",
+            "brief",
+        ]
+    )
+
+    import asyncio
+
+    asyncio.run(run_cli._run(args))
+
+    assert processed == [video.resolve()]
+    assert captured["run"]["resume"] is False
+    assert MediaLibrary(media_root).db_path.is_file()
