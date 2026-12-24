@@ -365,3 +365,70 @@ def test_resume_recovers_after_a_blocked_stage_with_parallel_branches(
     assert resumed["statuses"]["review"] == "completed"
     assert resumed["review_passed"] is True
     assert resumed.get("error") is None
+
+
+def test_resume_restores_original_inputs_when_only_project_id_and_resume_are_given(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    director = FakeDirector(tmp_path / "coordination", blocked_stage="grounding")
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+    asyncio.run(
+        workflow.run(
+            project_id="resume-restore",
+            video_path=video,
+            brief="Make a concise story",
+            constraints=["No spoilers"],
+            target_duration_s=4,
+        )
+    )
+
+    director.blocked_stage = None
+    director.calls.clear()
+    resumed = asyncio.run(workflow.run(project_id="resume-restore", resume=True))
+
+    assert resumed["statuses"]["grounding"] == "completed"
+    assert resumed["statuses"]["review"] == "completed"
+    assert resumed["brief"] == "Make a concise story"
+    assert resumed["constraints"] == ["No spoilers"]
+    assert resumed["target_duration_s"] == 4.0
+    assert director.calls == ["grounding", "editor", "render", "review"]
+
+
+def test_run_accepts_several_source_videos_and_passes_all_to_footage(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "a.mp4"
+    second = tmp_path / "b.mp4"
+    first.write_bytes(b"a")
+    second.write_bytes(b"b")
+    seen: list[list[Path]] = []
+    director = FakeDirector(tmp_path / "coordination")
+
+    async def record_footage(task, video_path, artifacts_dir):
+        seen.append(list(video_path))
+        return await director._finish("footage", task, artifacts_dir)
+
+    director.run_footage_task = record_footage  # type: ignore[method-assign]
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+
+    state = asyncio.run(
+        workflow.run(
+            project_id="multi-videos",
+            video_path=[first, second],
+            brief="Combine both",
+            target_duration_s=4,
+        )
+    )
+
+    assert state["statuses"]["review"] == "completed"
+    assert seen == [[first.resolve(), second.resolve()]]

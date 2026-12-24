@@ -58,5 +58,44 @@ class SceneSearchTools:
         )
 
     def inspect_scene(self, scene_id: str) -> SceneInspection:
-        """Return full scene metadata plus adjacent scene identifiers."""
-        return self.store.inspect(scene_id)
+        """Return full scene metadata plus adjacent scene identifiers.
+
+        For merged multi-source indexes, neighbors stay within the same source
+        video so local timestamps are never read as if they were contiguous.
+        """
+        inspection = self.store.inspect(scene_id)
+        source = inspection.scene.source_video
+        if source is None:
+            return inspection
+        scenes = _all_index_scenes(self.store.path)
+        ordered = [
+            scene
+            for scene in sorted(
+                scenes,
+                key=lambda item: (item.source_range.start_s, item.id),
+            )
+            if (scene.source_video or source) == source
+        ]
+        position = next(
+            (index for index, scene in enumerate(ordered) if scene.id == scene_id),
+            None,
+        )
+        if position is None:
+            return inspection
+        return SceneInspection(
+            scene=inspection.scene,
+            previous_scene_id=ordered[position - 1].id if position > 0 else None,
+            next_scene_id=(
+                ordered[position + 1].id if position + 1 < len(ordered) else None
+            ),
+        )
+
+
+def _all_index_scenes(path):
+    import sqlite3
+
+    from directorx.core.models import Scene
+
+    with sqlite3.connect(path) as connection:
+        rows = connection.execute("SELECT scene_json FROM scenes").fetchall()
+    return [Scene.model_validate_json(row[0]) for row in rows]

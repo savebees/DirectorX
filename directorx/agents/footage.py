@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 from directorx.coordination import (
@@ -35,13 +36,23 @@ class FootageAnalystAgent:
         self.artifacts_dir = artifacts_dir
         self.hierarchy_store = hierarchy_store
 
-    async def run(self, video_path: Path) -> VideoIndex:
-        return await self.indexer.build(video_path)
+    async def run(self, video_path: Path | Sequence[Path]) -> VideoIndex:
+        if isinstance(video_path, Path):
+            return await self.indexer.build(video_path)
+        paths = list(video_path)
+        if len(paths) == 1:
+            return await self.indexer.build(paths[0])
+        build_many = getattr(self.indexer, "build_many", None)
+        if build_many is None:
+            raise ValueError(
+                "Configured video indexer does not support multiple sources"
+            )
+        return await build_many(paths)
 
     async def run_task(
         self,
         task: TaskContext,
-        video_path: Path,
+        video_path: Path | Sequence[Path],
         runtime: CoordinationRuntime,
         artifacts_dir: Path | None = None,
     ) -> TaskResult:

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import subprocess
+import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 from directorx.core.models import (
@@ -49,6 +53,42 @@ def _probe_duration(path: Path) -> float:
     return duration
 
 
+def merge_video_indexes(indexes: Sequence[VideoIndex]) -> VideoIndex:
+    """Merge per-source indexes into one globally unique, scene-addressable index.
+
+    Scene and shot ids are namespaced by source order, and every scene keeps
+    its source path while its time range stays local to that source.
+    """
+
+    if not indexes:
+        raise ValueError("Merging video indexes requires at least one source")
+    if len(indexes) == 1:
+        return indexes[0]
+    scenes: list[Scene] = []
+    for source_number, index in enumerate(indexes, start=1):
+        prefix = f"source-{source_number:02d}-"
+        for scene in index.scenes:
+            shots = [
+                shot.model_copy(update={"id": prefix + shot.id}) for shot in scene.shots
+            ]
+            scenes.append(
+                scene.model_copy(
+                    update={
+                        "id": prefix + scene.id,
+                        "source_video": scene.source_video or index.video_path,
+                        "shots": shots,
+                    },
+                    deep=True,
+                )
+            )
+    return VideoIndex(
+        video_path=indexes[0].video_path,
+        duration_s=sum(index.duration_s for index in indexes),
+        scenes=scenes,
+        index_version=indexes[0].index_version,
+    )
+
+
 class HybridVideoIndexer:
     """Shot detection -> visual scene grouping -> captions -> tags -> index."""
 
@@ -87,6 +127,7 @@ class HybridVideoIndexer:
         if (
             decision.cached_index is not None
             and decision.cached_index.index_version == self.INDEX_VERSION
+            and decision.cached_index.source_fingerprint == decision.fingerprint
             and decision.cached_index.search_db_path is not None
             and decision.cached_index.search_db_path.exists()
         ):
@@ -147,6 +188,7 @@ class HybridVideoIndexer:
             scenes=scenes,
             index_version=self.INDEX_VERSION,
             search_db_path=search_path,
+            source_fingerprint=decision.fingerprint,
         )
         await asyncio.to_thread(
             SceneSearchStore(search_path, self.embedding_provider).build,
@@ -155,6 +197,70 @@ class HybridVideoIndexer:
         )
         await asyncio.to_thread(self.cache.commit, source, index)
         return index
+
+    async def build_many(self, video_paths: Sequence[Path]) -> VideoIndex:
+        """Index several sources into one scene set holding each source's path."""
+
+        paths = list(video_paths)
+        if not paths:
+            raise ValueError("At least one source video is required")
+        if len(paths) == 1:
+            return await self.build(paths[0])
+        indexes = [await self.build(path) for path in paths]
+        identity = json.dumps(
+            [
+                [str(index.video_path.resolve()), index.source_fingerprint]
+                for index in indexes
+            ],
+            ensure_ascii=False,
+        ).encode("utf-8")
+        digest = hashlib.sha256(identity).hexdigest()[:32]
+        aggregate_dir = self.cache.root / "multi" / digest
+        aggregate_index_path = aggregate_dir / "index.json"
+        aggregate_search_path = aggregate_dir / "search.sqlite3"
+        if aggregate_index_path.is_file() and aggregate_search_path.is_file():
+            cached = VideoIndex.model_validate_json(
+                aggregate_index_path.read_text(encoding="utf-8")
+            )
+            if (
+                cached.index_version == self.INDEX_VERSION
+                and cached.scenes
+                and all(scene.source_video for scene in cached.scenes)
+            ):
+                cached.search_db_path = aggregate_search_path
+                return cached
+        merged = merge_video_indexes(indexes)
+        documents = [scene_document(scene) for scene in merged.scenes]
+        embeddings = await self.embedding_provider.embed(documents)
+        if len(embeddings) != len(merged.scenes):
+            raise ValueError("Embedding provider returned the wrong number of vectors")
+        aggregate_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(
+            SceneSearchStore(aggregate_search_path, self.embedding_provider).build,
+            merged,
+            embeddings,
+        )
+        merged.search_db_path = aggregate_search_path
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=aggregate_dir,
+                prefix=".index.",
+                suffix=".tmp",
+                delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                stream.write(merged.model_dump_json(indent=2) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, aggregate_index_path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return merged
 
     async def _caption_with_checkpoint(
         self, scenes: list[Scene], checkpoint_path: Path

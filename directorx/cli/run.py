@@ -12,20 +12,23 @@ from directorx.workflow import DirectorWorkflow
 async def _run(args: argparse.Namespace) -> None:
     config = AppConfig.load(args.config)
     artifacts_dir = config.resolve(config.paths.artifacts_dir)
-    project_id = args.project_id or args.video.stem
+    project_id = args.project_id or args.video[0].stem
     project_artifacts_dir = artifacts_dir / project_id
     music_index = args.music_index
-    if music_index is None:
+    if music_index is None and not args.resume:
         candidate = artifacts_dir / "music-index.json"
         music_index = candidate if candidate.is_file() else None
     director = create_director(
         config,
         coordination_dir=artifacts_dir.parent / "coordination" / project_id,
     )
+    checkpoint_path = args.checkpoint or (
+        artifacts_dir / "directorx-checkpoints.sqlite3"
+    )
     workflow = DirectorWorkflow(
         director,
         artifacts_dir=project_artifacts_dir,
-        checkpoint_path=args.checkpoint,
+        checkpoint_path=checkpoint_path,
         max_revisions=args.max_revisions,
     )
     brief = args.brief
@@ -54,23 +57,36 @@ def parser() -> argparse.ArgumentParser:
         description="Run the DirectorX LangGraph video editing workflow",
     )
     value.add_argument("--config", type=Path, default=Path("config.toml"))
-    value.add_argument("--video", required=True, type=Path)
-    brief = value.add_mutually_exclusive_group(required=True)
+    value.add_argument(
+        "--video",
+        action="append",
+        type=Path,
+        help="Source video; repeat to combine several sources in this order",
+    )
+    brief = value.add_mutually_exclusive_group()
     brief.add_argument("--brief")
     brief.add_argument("--brief-file", type=Path)
     value.add_argument("--project-id")
     value.add_argument(
         "--resume",
         action="store_true",
-        help="Continue the interrupted project from its LangGraph checkpoint",
+        help=(
+            "Continue the interrupted project from its checkpoint. With "
+            "--resume, omitted inputs are restored from the checkpoint."
+        ),
     )
-    value.add_argument("--constraint", action="append", default=[])
-    value.add_argument("--target-duration", type=float, default=60.0)
+    value.add_argument("--constraint", action="append")
+    value.add_argument(
+        "--target-duration",
+        type=float,
+        default=None,
+        help="Target edit duration in seconds (default: 60.0)",
+    )
     value.add_argument("--music-index", type=Path)
     value.add_argument(
         "--checkpoint",
         type=Path,
-        default=Path("artifacts") / "directorx-checkpoints.sqlite3",
+        help="Checkpoint path (default: <artifacts_dir>/directorx-checkpoints.sqlite3)",
     )
     value.add_argument(
         "--max-revisions",
@@ -84,8 +100,24 @@ def parser() -> argparse.ArgumentParser:
     return value
 
 
+def _validate_arguments(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    if args.resume:
+        if args.project_id is None:
+            parser.error("--project-id is required with --resume")
+        return
+    if not args.video:
+        parser.error("--video is required unless --resume is used")
+    if args.brief is None and args.brief_file is None:
+        parser.error("--brief or --brief-file is required unless --resume is used")
+
+
 def main() -> None:
-    asyncio.run(_run(parser().parse_args()))
+    parser_instance = parser()
+    args = parser_instance.parse_args()
+    _validate_arguments(parser_instance, args)
+    asyncio.run(_run(args))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from directorx.coordination import (
@@ -69,7 +70,7 @@ class DirectorAgent:
     async def run_footage_task(
         self,
         task: TaskContext,
-        video_path: Path,
+        video_path: Path | Sequence[Path],
         artifacts_dir: Path | None = None,
     ) -> TaskResult:
         if task.assignee != AgentRole.FOOTAGE_ANALYST:

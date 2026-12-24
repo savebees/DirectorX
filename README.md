@@ -101,9 +101,11 @@ Build the music index once, then run the workflow. The runner automatically disc
 
 Use `--brief-file` for a longer brief, `--constraint` more than once for editorial constraints, and `--project-id` to choose an explicit output directory. Project identifiers are immutable: use a new identifier for a new run instead of reusing a completed project.
 
-Every run also writes a LangGraph checkpoint. If a stage is blocked (for example by a transient provider error), rerun the same command with the same argument plus `--resume` to continue from that checkpoint: completed stages are skipped and retried stages record new task attempts. Reusing a project id without `--resume` is rejected.
+Pass `--video` more than once to combine several source videos into one edit; clips keep their own source path and final order follows the order you list the sources. `directorx.cli.check` accepts the same repeated `--video`. Footage indexes are cached by source content fingerprint, so two files with the same name (or a same-name replacement) never share stale scenes.
 
-When the reviewer returns `passed=false`, DirectorX maps issue timestamps back to beats, adds the review feedback to just those beats' visual intent, and takes one more grounding -> editor -> render -> review pass. Control this with `--max-revisions` (default 1; use 0 to disable). The inputs and outputs of a revision are kept under `artifacts/<project>/revisions/`; when the revised cut passes, its files are copied back to the canonical top-level names and the first cut is archived under `revisions/00-original/`.
+Every run writes a LangGraph checkpoint. If a stage is blocked (for example by a transient provider error), rerun with `--project-id <id> --resume --checkpoint <same checkpoint>`; omitted videos, brief, constraints, target duration, and music index are restored from the checkpoint. Completed stages are skipped and retried stages record new task attempts. Reusing a project id without `--resume` is rejected; inputs supplied with `--resume` must match the original run.
+
+Before VLM review, deterministic FFmpeg checks inspect the rendered MP4 for black frames, audio silence, missing streams, and duration drift against the edit timeline. Toggle and tune them under `[review] deterministic_checks` and its thresholds. When review returns `passed=false`, DirectorX maps issue timestamps back to beats and routes by issue `kind`: `visual` re-grounds flagged beats, `narration` re-synthesizes narration, and `timing` returns directly to the editor. Control rounds with `--max-revisions` (default 1; use 0 to disable). Each round's inputs and outputs live under `artifacts/<project>/revisions/`; when a revised cut passes, its files are copied back to the canonical top-level names and the first cut is archived under `revisions/00-original/`.
 
 ## Outputs
 
@@ -127,7 +129,7 @@ artifacts/
     revisions/
 ```
 
-The searchable footage cache lives under `.video-index/` and contains `index.json`, `search.sqlite3`, keyframes, and model checkpoints for each source filename. Coordination records and LangGraph checkpoints are stored separately so the manifests remain easy to inspect or move.
+The searchable footage cache lives under `.video-index/` and contains `index.json`, `search.sqlite3`, keyframes, and model checkpoints keyed by source content fingerprint. Coordination records and LangGraph checkpoints are stored separately so the manifests remain easy to inspect or move.
 
 ## Configuration
 

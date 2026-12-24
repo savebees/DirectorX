@@ -89,6 +89,13 @@ duck_under_voice_db = -9.0
 
 [review]
 max_frames = 12
+deterministic_checks = true
+black_frame_min_duration_s = 0.2
+black_frame_pixel_threshold = 0.10
+black_frame_picture_ratio = 0.98
+silence_noise_db = -50.0
+silence_min_duration_s = 0.35
+duration_tolerance_s = 0.5
 
 [render]
 enabled = true

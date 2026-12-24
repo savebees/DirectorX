@@ -16,10 +16,15 @@ from directorx.coordination import (
 from directorx.core.models import (
     EditTimeline,
     NarrationManifest,
+    ReviewIssue,
     ReviewReport,
     Storyboard,
 )
-from directorx.core.ports import ReviewFrameExtractor, ReviewModel
+from directorx.core.ports import (
+    ReviewFrameExtractor,
+    ReviewModel,
+    VideoQualityChecker,
+)
 from directorx.services.review import _probe_duration
 
 
@@ -38,6 +43,7 @@ class ReviewAgent:
         min_voice_coverage: float = 0.65,
         max_voice_coverage: float = 0.88,
         max_freeze_per_clip_s: float = 0.3,
+        quality_checker: VideoQualityChecker | None = None,
     ) -> None:
         if max_frames <= 0:
             raise ValueError("Review max_frames must be positive")
@@ -48,6 +54,7 @@ class ReviewAgent:
         self.min_voice_coverage = min_voice_coverage
         self.max_voice_coverage = max_voice_coverage
         self.max_freeze_per_clip_s = max_freeze_per_clip_s
+        self.quality_checker = quality_checker
 
     async def run(self, video_path: Path, work_dir: Path) -> ReviewReport:
         duration_s = await asyncio.to_thread(_probe_duration, video_path)
@@ -71,8 +78,10 @@ class ReviewAgent:
         try:
             video_path = self._load_video(task)
             context = self._load_edit_context(task)
+            expected_duration_s: float | None = None
             if context is not None:
                 self._validate_edit_context(*context)
+                expected_duration_s = context[2].duration_s
             destination = artifacts_dir or self.artifacts_dir
             if destination is None:
                 raise ValueError("Review requires a configured artifacts directory")
@@ -81,7 +90,22 @@ class ReviewAgent:
             if report_path.exists():
                 raise FileExistsError(report_path)
             staging_dir = Path(tempfile.mkdtemp(dir=destination, prefix=".review."))
-            report = await self.run(video_path, staging_dir)
+            quality_issues: list[ReviewIssue] = []
+            if self.quality_checker is not None:
+                quality_issues = await self.quality_checker.inspect(
+                    video_path, expected_duration_s=expected_duration_s
+                )
+            if quality_issues:
+                report = ReviewReport(
+                    passed=False,
+                    summary=(
+                        "Deterministic video checks found "
+                        f"{len(quality_issues)} issue(s)."
+                    ),
+                    issues=quality_issues,
+                )
+            else:
+                report = await self.run(video_path, staging_dir)
             temporary = staging_dir / "review.json"
             temporary.write_text(
                 report.model_dump_json(indent=2) + "\n", encoding="utf-8"

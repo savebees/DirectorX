@@ -41,9 +41,12 @@ def _check(args: argparse.Namespace) -> int:
         if shutil.which(executable) is None:
             failures.append(f"missing executable on PATH: {executable}")
 
-    video = args.video.resolve()
-    if not video.is_file():
-        failures.append(f"video does not exist: {video}")
+    videos = [video.expanduser().resolve() for video in args.video]
+    for video in videos:
+        if not video.is_file():
+            failures.append(f"video does not exist: {video}")
+    if len(set(videos)) != len(videos):
+        failures.append("source videos must be unique")
 
     subtitle = (
         config.resolve(config.transcription.subtitle_path)
@@ -86,7 +89,8 @@ def _check(args: argparse.Namespace) -> int:
     if not music_index.is_file():
         failures.append(f"music index does not exist: {music_index.resolve()}")
 
-    print(f"VIDEO={video}")
+    for video in videos:
+        print(f"VIDEO={video}")
     print(f"SUBTITLE_FONT={subtitle_font or '(none)'}")
     print(f"MUSIC_FILES={len(music_files)}")
     print(f"MUSIC_INDEX={music_index.resolve()}")
@@ -105,7 +109,13 @@ def parser() -> argparse.ArgumentParser:
         description="Check prerequisites for a real DirectorX video run",
     )
     value.add_argument("--config", type=Path, default=Path("config.toml"))
-    value.add_argument("--video", required=True, type=Path)
+    value.add_argument(
+        "--video",
+        required=True,
+        action="append",
+        type=Path,
+        help="Source video; repeat to check several sources",
+    )
     value.add_argument("--music-index", type=Path)
     return value
 

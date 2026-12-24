@@ -132,6 +132,10 @@ class RenderAgent:
     ) -> RenderPlan:
         if not timeline.source_video.is_file():
             raise FileNotFoundError(timeline.source_video)
+        for clip in timeline.clips:
+            clip_source = clip.source_video or timeline.source_video
+            if not clip_source.is_file():
+                raise FileNotFoundError(clip_source)
         if not sound.track.path.is_file():
             raise FileNotFoundError(sound.track.path)
         segments_by_beat = cls._unique_by_beat(narration.segments, "narration")

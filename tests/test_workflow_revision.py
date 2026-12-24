@@ -227,6 +227,7 @@ class RevisionDirector:
                     else [
                         ReviewIssue(
                             timestamp_s=5.0,
+                            kind="visual",
                             description="The second beat shows a broken cut.",
                         )
                     ]
@@ -283,6 +284,98 @@ class RevisionDirector:
 
     async def run_review_task(self, task, artifacts_dir):
         return await self._finish("review", task, artifacts_dir)
+
+
+def test_narration_issue_routes_revision_to_narration_only(tmp_path: Path) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"source")
+    director = NarrationRevisionDirector(tmp_path / "coordination", video, tmp_path)
+    artifacts = tmp_path / "artifacts"
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=artifacts,
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+        max_revisions=1,
+    )
+
+    state = asyncio.run(
+        workflow.run(
+            project_id="narration-revision-test",
+            video_path=video,
+            brief="Tell the two-beat story",
+            target_duration_s=8,
+        )
+    )
+
+    assert state["review_passed"] is True
+    assert state["revision_target"] == "narration"
+    assert state["revision_count"] == 1
+    assert director.narration_revisions == 1
+    assert director.calls.count("screenwriter") == 1
+    assert director.calls.count("sound") == 1
+    revision_dir = artifacts / "revisions" / "01"
+    assert (revision_dir / "narration.json").is_file()
+    assert not (revision_dir / "storyboard.json").exists()
+    assert (artifacts / "final.mp4").read_bytes() == b"render-2"
+
+
+class NarrationRevisionDirector(RevisionDirector):
+    ISSUE_KIND = "narration"
+    ISSUE_SUMMARY = "The voice is cut off."
+    ISSUE_DESCRIPTION = "Voice cuts out during beat one."
+
+    def __init__(self, root: Path, source: Path, tmp_path: Path) -> None:
+        super().__init__(root, source, tmp_path)
+        self.narration_revisions = 0
+
+    async def _finish(self, stage, task, artifacts_dir: Path) -> TaskResult:
+        if stage == "review":
+            self.calls.append(stage)
+            self.review_calls += 1
+            self.runtime.delegate(AgentRole.DIRECTOR, task)
+            passed = self.review_calls > 1
+            report = ReviewReport(
+                passed=passed,
+                summary=(
+                    "Looks good after re-voicing." if passed else self.ISSUE_SUMMARY
+                ),
+                issues=(
+                    []
+                    if passed
+                    else [
+                        ReviewIssue(
+                            timestamp_s=1.0,
+                            kind=self.ISSUE_KIND,
+                            description=self.ISSUE_DESCRIPTION,
+                        )
+                    ]
+                ),
+            )
+            path = artifacts_dir / "review.json"
+            path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+            self.runtime.submit_result(
+                task.assignee,
+                TaskResult(
+                    task_id=task.task_id,
+                    agent=task.assignee,
+                    status="completed" if passed else "blocked",
+                    summary=report.summary,
+                    output_artifacts=[ArtifactRef(name="review", path=path)],
+                ),
+            )
+            return self.runtime.read_result(AgentRole.DIRECTOR, task.task_id)
+        return await super()._finish(stage, task, artifacts_dir)
+
+    async def run_narration_task(self, task, artifacts_dir):
+        if artifacts_dir.name != "artifacts":
+            self.narration_revisions += 1
+        return await self._finish("narration", task, artifacts_dir)
+
+
+class TimingRevisionDirector(NarrationRevisionDirector):
+    ISSUE_KIND = "timing"
+    ISSUE_SUMMARY = "The edit is too fast at beat one."
+    ISSUE_DESCRIPTION = "Beat one ends too quickly."
 
 
 def test_review_failure_revises_flagged_beats_and_promotes_the_result(
@@ -397,3 +490,38 @@ def test_review_issue_timestamps_map_to_the_covering_beat() -> None:
         "beat-1",
         "beat-2",
     ]
+
+
+def test_timing_issue_routes_revision_to_editor_without_regrounding(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"source")
+    director = TimingRevisionDirector(tmp_path / "coordination", video, tmp_path)
+    artifacts = tmp_path / "artifacts"
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=artifacts,
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+        max_revisions=1,
+    )
+
+    state = asyncio.run(
+        workflow.run(
+            project_id="timing-revision-test",
+            video_path=video,
+            brief="Tell the two-beat story",
+            target_duration_s=8,
+        )
+    )
+
+    assert state["review_passed"] is True
+    assert state["revision_target"] == "editor"
+    assert director.calls.count("grounding") == 1
+    assert director.calls.count("editor") == 2
+    assert director.calls.count("render") == 2
+    assert director.calls.count("narration") == 1
+    revision_dir = artifacts / "revisions" / "01"
+    assert (revision_dir / "timeline.json").is_file()
+    assert not (revision_dir / "grounding.json").exists()
+    assert (artifacts / "final.mp4").read_bytes() == b"render-2"

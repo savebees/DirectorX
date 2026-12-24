@@ -664,3 +664,101 @@ def test_ffmpeg_grounding_extractor_labels_exact_timestamps(
     ]
     with Image.open(frames[0].path) as image:
         assert max(image.size) <= 24
+
+
+def test_scene_retriever_keeps_candidate_coordinates_local_to_each_source(
+    tmp_path: Path,
+) -> None:
+    from directorx.agents.grounding import SceneRetriever
+
+    first_source = tmp_path / "a.mp4"
+    second_source = tmp_path / "b.mp4"
+    first_source.write_bytes(b"a")
+    second_source.write_bytes(b"b")
+    scenes = [
+        Scene(
+            id="source-01-scene-00000",
+            source_range=TimeRange(start_s=0, end_s=10),
+            source_video=first_source,
+            caption="city traffic opening",
+            short_summary="City traffic.",
+        ),
+        Scene(
+            id="source-02-scene-00000",
+            source_range=TimeRange(start_s=35, end_s=45),
+            source_video=second_source,
+            caption="city traffic ending",
+            short_summary="City traffic second source.",
+        ),
+    ]
+    provider = HashingEmbeddingProvider(dimension=32)
+    search_path = tmp_path / "search.sqlite3"
+    index = VideoIndex(
+        video_path=first_source,
+        duration_s=55,
+        scenes=scenes,
+        search_db_path=search_path,
+    )
+    embeddings = asyncio.run(
+        provider.embed([scene_document(scene) for scene in scenes])
+    )
+    SceneSearchStore(search_path, provider).build(index, embeddings)
+    summary = StorySummary(
+        title="City",
+        short_summary="Two shots.",
+        sequences=[
+            StorySequence(
+                id="sequence-0001",
+                title="First",
+                short_summary="First",
+                scene_ids=[scenes[0].id],
+            ),
+            StorySequence(
+                id="sequence-0002",
+                title="Second",
+                short_summary="Second",
+                scene_ids=[scenes[1].id],
+            ),
+        ],
+        acts=[
+            StoryAct(
+                id="act-0001",
+                title="Both",
+                short_summary="Both",
+                sequence_ids=["sequence-0001", "sequence-0002"],
+            )
+        ],
+    )
+    shot = ShotRequest(
+        id="shot-00001",
+        beat_id="beat-01",
+        narration_text="A city scene.",
+        story_content="A city scene.",
+        visual_query="city",
+        mood="busy",
+        target_duration_s=5,
+        source_sequence_ids=["sequence-0001", "sequence-0002"],
+        evidence_scene_ids=["source-01-scene-00000", "source-02-scene-00000"],
+    )
+
+    candidates = asyncio.run(
+        SceneRetriever(provider).search(
+            shot,
+            index,
+            summary,
+            limit=2,
+            padding_s=1.0,
+        )
+    )
+
+    by_anchor = {item.anchor_scene_id: item for item in candidates}
+    assert by_anchor["source-01-scene-00000"].source_range == TimeRange(
+        start_s=0, end_s=10
+    )
+    # Padding is clamped to the allowed range of the second source itself.
+    assert by_anchor["source-02-scene-00000"].source_range == TimeRange(
+        start_s=35, end_s=45
+    )
+    assert by_anchor["source-01-scene-00000"].source_video == first_source
+    assert by_anchor["source-02-scene-00000"].source_video == second_source
+    assert by_anchor["source-02-scene-00000"].scene_ids == ["source-02-scene-00000"]

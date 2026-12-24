@@ -14,6 +14,7 @@ from .models import (
     NarrationDelivery,
     NarrationDraft,
     RenderPlan,
+    ReviewIssue,
     ReviewReport,
     Scene,
     SceneTags,
@@ -156,3 +157,9 @@ class ReviewModel(Protocol):
     async def inspect(
         self, duration_s: float, frames: list[GroundingFrame]
     ) -> ReviewReport: ...
+
+
+class VideoQualityChecker(Protocol):
+    async def inspect(
+        self, video_path: Path, *, expected_duration_s: float | None = None
+    ) -> list[ReviewIssue]: ...

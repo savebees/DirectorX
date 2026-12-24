@@ -65,6 +65,17 @@ class FixedDetector:
         ]
 
 
+class ShortRangeDetector:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def detect(self, video_path: Path, duration_s: float) -> list[Shot]:
+        self.calls += 1
+        return [
+            Shot(id="shot-00000", source_range=TimeRange(start_s=0, end_s=duration_s))
+        ]
+
+
 class FixedTranscriber:
     def __init__(self) -> None:
         self.calls = 0
@@ -323,7 +334,9 @@ def test_hybrid_index_cache_and_search_tools(tmp_path: Path) -> None:
         == 1
     )
     registry = json.loads((tmp_path / "index-cache" / "registry.json").read_text())
-    assert registry[video.name]["index_dir"] == f"indexes/{video.name}"
+    entry = next(iter(registry.values()))
+    assert entry["video_name"] == video.name
+    assert (tmp_path / "index-cache" / entry["index_dir"]).is_dir()
 
     tools = SceneSearchTools(SceneSearchStore(first.search_db_path, embeddings))
     scene_hits = asyncio.run(tools.search_scenes("发现秘密箱子", limit=2))
@@ -376,3 +389,75 @@ def test_hybrid_index_cache_and_search_tools(tmp_path: Path) -> None:
         tools.search_hierarchy("searches warehouse", node_type="sequence", limit=2)
     )
     assert hierarchy_hits[0].node_id == "sequence-0001"
+
+
+def _build_cache_fingerprint_indexer(
+    tmp_path: Path, detector, transcriber, keyframes, captioner, tagger
+):
+    return HybridVideoIndexer(
+        cache_dir=tmp_path / "index-cache",
+        shot_detector=detector,
+        scene_grouper=VisualSceneGrouper(
+            FixedVisualEmbedder(), similarity_threshold=0.9, max_scene_duration_s=4
+        ),
+        transcriber=transcriber,
+        keyframe_extractor=keyframes,
+        captioner=captioner,
+        tagger=tagger,
+        embedding_provider=HashingEmbeddingProvider(dimension=128),
+    )
+
+
+def test_index_cache_separates_same_named_sources_from_different_directories(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "camera-a" / "clip.mp4"
+    second = tmp_path / "camera-b" / "clip.mp4"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    _make_video(first, duration=4)
+    _make_video(second, duration=8)
+    detector = ShortRangeDetector()
+    transcriber = FixedTranscriber()
+    keyframes = FakeKeyframes()
+    indexer = _build_cache_fingerprint_indexer(
+        tmp_path, detector, transcriber, keyframes, FixedCaptioner(), FixedTagger()
+    )
+
+    index_a = asyncio.run(indexer.build(first))
+    index_b = asyncio.run(indexer.build(second))
+
+    assert index_a.video_path == first.resolve()
+    assert index_b.video_path == second.resolve()
+    assert index_a.source_fingerprint != index_b.source_fingerprint
+    assert index_a.search_db_path != index_b.search_db_path
+    assert detector.calls == 2
+    assert index_a.duration_s < index_b.duration_s
+
+    asyncio.run(indexer.build(first))
+    assert detector.calls == 2
+
+
+def test_replacing_a_same_name_video_invalidates_the_cache(tmp_path: Path) -> None:
+    video = tmp_path / "clip.mp4"
+    _make_video(video, duration=4)
+    detector = ShortRangeDetector()
+    indexer = _build_cache_fingerprint_indexer(
+        tmp_path,
+        detector,
+        FixedTranscriber(),
+        FakeKeyframes(),
+        FixedCaptioner(),
+        FixedTagger(),
+    )
+
+    first = asyncio.run(indexer.build(video))
+    replacement = tmp_path / "replacement.mp4"
+    _make_video(replacement, duration=6)
+    replacement.replace(video)
+    second = asyncio.run(indexer.build(video))
+
+    assert detector.calls == 2
+    assert second.video_path == video.resolve()
+    assert second.source_fingerprint != first.source_fingerprint
+    assert second.duration_s > first.duration_s

@@ -65,10 +65,22 @@ class SceneRetriever:
             preferred_scene_ids.extend(sequences[sequence_id].scene_ids)
         allowed_scene_ids = set(preferred_scene_ids)
         allowed_scenes = [scenes[scene_id] for scene_id in allowed_scene_ids]
-        allowed_range = TimeRange(
-            start_s=min(scene.source_range.start_s for scene in allowed_scenes),
-            end_s=max(scene.source_range.end_s for scene in allowed_scenes),
-        )
+        allowed_ranges: dict[Path, TimeRange] = {}
+        for scene in allowed_scenes:
+            source = scene.source_video or index.video_path
+            source_range = allowed_ranges.get(source)
+            allowed_ranges[source] = TimeRange(
+                start_s=(
+                    min(source_range.start_s, scene.source_range.start_s)
+                    if source_range is not None
+                    else scene.source_range.start_s
+                ),
+                end_s=(
+                    max(source_range.end_s, scene.source_range.end_s)
+                    if source_range is not None
+                    else scene.source_range.end_s
+                ),
+            )
 
         scores: dict[str, float] = {}
         for scene_id in preferred_scene_ids:
@@ -112,7 +124,7 @@ class SceneRetriever:
                 index,
                 padding_s,
                 number,
-                allowed_range,
+                allowed_ranges[scenes[scene_id].source_video or index.video_path],
             )
             for number, scene_id in enumerate(ranked, start=1)
         ]
@@ -131,6 +143,7 @@ class SceneRetriever:
     ) -> GroundingCandidate:
         scenes = {scene.id: scene for scene in index.scenes}
         scene = scenes[scene_id]
+        source_video = scene.source_video or index.video_path
         source_range = TimeRange(
             start_s=max(
                 allowed_range.start_s,
@@ -144,7 +157,8 @@ class SceneRetriever:
         overlapping_scene_ids = [
             candidate.id
             for candidate in index.scenes
-            if candidate.source_range.end_s > source_range.start_s
+            if (candidate.source_video or index.video_path) == source_video
+            and candidate.source_range.end_s > source_range.start_s
             and candidate.source_range.start_s < source_range.end_s
         ]
         return GroundingCandidate(
@@ -153,6 +167,7 @@ class SceneRetriever:
             scene_ids=overlapping_scene_ids,
             source_range=source_range,
             retrieval_score=score,
+            source_video=source_video,
         )
 
 
@@ -219,8 +234,9 @@ class GroundingAgent:
         )
         localized: list[tuple[GroundingCandidate, GroundingDecision]] = []
         for candidate in candidates:
+            candidate_source = candidate.source_video or index.video_path
             frames = await self.frame_extractor.extract(
-                index.video_path,
+                candidate_source,
                 candidate.source_range,
                 work_dir / candidate.id / "coarse",
                 fps=self.coarse_fps,
@@ -251,8 +267,9 @@ class GroundingAgent:
                     "proposal_range": coarse_decision.source_range,
                 }
             )
+            candidate_source = candidate.source_video or index.video_path
             frames = await self.frame_extractor.extract(
-                index.video_path,
+                candidate_source,
                 refinement_candidate.source_range,
                 work_dir / candidate.id / "refine",
                 fps=self.refine_fps,
@@ -275,7 +292,8 @@ class GroundingAgent:
                 source_scene_ids = [
                     scene.id
                     for scene in index.scenes
-                    if scene.source_range.end_s > source_range.start_s
+                    if (scene.source_video or index.video_path) == candidate_source
+                    and scene.source_range.end_s > source_range.start_s
                     and scene.source_range.start_s < source_range.end_s
                 ]
                 if not source_scene_ids:
@@ -286,6 +304,7 @@ class GroundingAgent:
                     beat_id=shot.beat_id,
                     source_scene_ids=source_scene_ids,
                     source_range=source_range,
+                    source_video=candidate_source,
                     target_duration_s=shot.target_duration_s,
                     confidence=decision.confidence,
                     evidence_frame_ids=decision.evidence_frame_ids,

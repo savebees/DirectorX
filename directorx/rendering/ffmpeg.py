@@ -45,24 +45,34 @@ class FFmpegRenderer:
         return plan.output_path
 
     def command(self, plan: RenderPlan) -> list[str]:
-        args = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(plan.source_video),
-        ]
+        source_paths: list[Path] = []
+        seen_sources: set[Path] = set()
+        for source in [
+            plan.source_video,
+            *(clip.source_video for clip in plan.clips if clip.source_video),
+        ]:
+            key = source.resolve()
+            if key not in seen_sources:
+                seen_sources.add(key)
+                source_paths.append(source)
+        source_indexes = {
+            source.resolve(): index for index, source in enumerate(source_paths)
+        }
+        args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+        for source in source_paths:
+            args.extend(["-i", str(source)])
         for narration in plan.narration:
             args.extend(["-i", str(narration.audio_path)])
 
-        music_input = 1 + len(plan.narration)
+        narration_offset = len(source_paths)
+        music_input = narration_offset + len(plan.narration)
         args.extend(["-stream_loop", "-1", "-i", str(plan.sound.track.path)])
 
         filters: list[str] = []
         video_labels: list[str] = []
         for idx, clip in enumerate(plan.clips):
+            clip_source = clip.source_video or plan.source_video
+            source_input = source_indexes[clip_source.resolve()]
             label = f"v{idx}"
             source_duration = clip.source_range.duration_s
             pad_duration = max(0.0, clip.target_duration_s - source_duration)
@@ -72,7 +82,7 @@ class FFmpegRenderer:
                 else ""
             )
             filters.append(
-                f"[0:v]trim=start={clip.source_range.start_s:.6f}:"
+                f"[{source_input}:v]trim=start={clip.source_range.start_s:.6f}:"
                 f"end={clip.source_range.end_s:.6f},setpts=PTS-STARTPTS,"
                 f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
                 f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2,"
@@ -101,7 +111,7 @@ class FFmpegRenderer:
 
         narration_inputs = {
             narration.beat_id: (idx, narration)
-            for idx, narration in enumerate(plan.narration, start=1)
+            for idx, narration in enumerate(plan.narration, start=narration_offset)
         }
         narration_labels: list[str] = []
         for beat_index, beat in enumerate(plan.beats):

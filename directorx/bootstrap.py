@@ -51,6 +51,7 @@ from directorx.services.sound import (
     LocalClapAudioTextEmbeddingProvider,
     LocalMusicIndexBuilder,
 )
+from directorx.services.video_quality import FFmpegVideoQualityChecker
 
 
 @dataclass(frozen=True)
@@ -214,6 +215,18 @@ def create_music_index_builder(config: AppConfig) -> LocalMusicIndexBuilder:
 
 
 def create_review_agent(config: AppConfig) -> ReviewAgent:
+    quality_checker = (
+        FFmpegVideoQualityChecker(
+            black_min_duration_s=config.review.black_frame_min_duration_s,
+            black_pixel_threshold=config.review.black_frame_pixel_threshold,
+            black_picture_ratio=config.review.black_frame_picture_ratio,
+            silence_noise_db=config.review.silence_noise_db,
+            silence_min_duration_s=config.review.silence_min_duration_s,
+            duration_tolerance_s=config.review.duration_tolerance_s,
+        )
+        if config.review.deterministic_checks
+        else None
+    )
     return ReviewAgent(
         OpenAICompatibleReviewModel(
             model=config.vlm.model,
@@ -230,6 +243,7 @@ def create_review_agent(config: AppConfig) -> ReviewAgent:
         min_voice_coverage=config.edit.min_voice_coverage,
         max_voice_coverage=config.edit.max_voice_coverage,
         max_freeze_per_clip_s=config.edit.max_freeze_per_clip_s,
+        quality_checker=quality_checker,
     )
 
 

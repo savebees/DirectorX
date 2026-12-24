@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, TypedDict
 
@@ -47,6 +48,7 @@ class WorkflowState(TypedDict, total=False):
 
     project_id: str
     video_path: str
+    video_paths: list[str]
     brief: str
     constraints: list[str]
     target_duration_s: float
@@ -61,6 +63,7 @@ class WorkflowState(TypedDict, total=False):
     revision_count: int
     revision_dir: str | None
     revision_beats: list[str]
+    revision_target: str | None
 
 
 _STAGE_ARTIFACTS: dict[str, tuple[str, ...]] = {
@@ -155,17 +158,26 @@ class DirectorWorkflow:
             self._review_route,
             {"revise": "revision", "stop": END},
         )
-        builder.add_edge("revision", "grounding")
+        builder.add_conditional_edges(
+            "revision",
+            self._revision_target_route,
+            {
+                "grounding": "grounding",
+                "narration": "narration",
+                "editor": "editor",
+                "stop": END,
+            },
+        )
         return builder.compile(checkpointer=checkpointer)
 
     async def run(
         self,
         *,
         project_id: str,
-        video_path: Path,
-        brief: str,
+        video_path: Path | Sequence[Path] | None = None,
+        brief: str | None = None,
         constraints: list[str] | None = None,
-        target_duration_s: float = 60.0,
+        target_duration_s: float | None = None,
         music_index_path: Path | None = None,
         resume: bool = False,
     ) -> WorkflowState:
@@ -175,47 +187,23 @@ class DirectorWorkflow:
             or Path(project_id).name != project_id
         ):
             raise ValueError("project_id must be a non-empty directory-safe identifier")
-        if not brief.strip():
-            raise ValueError("brief cannot be empty")
-        if not video_path.is_file():
-            raise FileNotFoundError(video_path)
-        if target_duration_s <= 0:
-            raise ValueError("target_duration_s must be positive")
-
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        self._ensure_project_memory(
-            project_id,
-            brief,
-            constraints or [],
-        )
-        initial: WorkflowState = {
-            "project_id": project_id,
-            "video_path": str(video_path.resolve()),
-            "brief": brief,
-            "constraints": constraints or [],
-            "target_duration_s": target_duration_s,
-            "music_index_path": (
-                str(music_index_path.resolve())
-                if music_index_path is not None
-                else None
-            ),
-            "artifacts": {"source-video": str(video_path.resolve())},
-            "statuses": {},
-            "task_results": {},
-            "current_stage": "",
-            "error": None,
-            "review_passed": False,
-            "run_attempt": 1,
-            "revision_count": 0,
-            "revision_dir": None,
-            "revision_beats": [],
-        }
         config = {"configurable": {"thread_id": project_id}}
         if self.checkpoint_path is None:
             if resume:
                 raise ValueError("Resume requires a checkpoint path")
+            inputs = self._explicit_run_inputs(
+                video_path,
+                brief,
+                constraints,
+                target_duration_s,
+                music_index_path,
+            )
+            self._ensure_project_memory(project_id, inputs[1], inputs[2])
+            initial = self._initial_state(project_id, *inputs)
             state = await self.build_graph().ainvoke(initial, config=config)
             return self._normalize_state(state)
+
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         async with AsyncSqliteSaver.from_conn_string(
             str(self.checkpoint_path)
@@ -233,18 +221,18 @@ class DirectorWorkflow:
                 if self._all_stages_completed(previous_values):
                     raise ValueError(
                         f"Project {project_id!r} already completed; "
-                        "start a new project id instead of resuming"
+                        "start a new project id instead of resuming it"
                     )
-                if previous_values.get("video_path") != initial["video_path"]:
-                    raise ValueError("Resume requires the original source video")
-                if previous_values.get("brief") != brief:
-                    raise ValueError("Resume requires the original brief")
-                if list(previous_values.get("constraints", [])) != (constraints or []):
-                    raise ValueError("Resume requires the original constraints")
-                if float(previous_values.get("target_duration_s", 0.0)) != (
-                    target_duration_s
-                ):
-                    raise ValueError("Resume requires the original target duration")
+                inputs = self._resume_run_inputs(
+                    previous_values,
+                    video_path,
+                    brief,
+                    constraints,
+                    target_duration_s,
+                    music_index_path,
+                )
+                self._ensure_project_memory(project_id, inputs[1], inputs[2])
+                initial = self._initial_state(project_id, *inputs)
                 initial["statuses"] = dict(previous_values.get("statuses", {}))
                 initial["artifacts"] = dict(
                     previous_values.get("artifacts", initial["artifacts"])
@@ -261,6 +249,7 @@ class DirectorWorkflow:
                 initial["revision_beats"] = list(
                     previous_values.get("revision_beats", [])
                 )
+                initial["revision_target"] = previous_values.get("revision_target")
                 # Passing "" clears the previous blocked message via the merge
                 # reducer; a newly blocked stage will replace it with its own.
                 initial["error"] = ""
@@ -271,8 +260,134 @@ class DirectorWorkflow:
                     f"Checkpoint already exists for project {project_id!r}; "
                     "pass resume=True (--resume) to continue it"
                 )
+            inputs = self._explicit_run_inputs(
+                video_path,
+                brief,
+                constraints,
+                target_duration_s,
+                music_index_path,
+            )
+            self._ensure_project_memory(project_id, inputs[1], inputs[2])
+            initial = self._initial_state(project_id, *inputs)
             state = await graph.ainvoke(initial, config=config)
             return self._normalize_state(state)
+
+    @classmethod
+    def _normalize_video_paths(cls, video_path: Path | Sequence[Path]) -> list[Path]:
+        if isinstance(video_path, (str, Path)):
+            raw = [Path(video_path)]
+        else:
+            raw = [Path(item) for item in video_path]
+        if not raw:
+            raise ValueError("At least one source video is required")
+        resolved = [path.expanduser().resolve() for path in raw]
+        for path in resolved:
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        if len(set(resolved)) != len(resolved):
+            raise ValueError("Source videos must be unique")
+        return resolved
+
+    @classmethod
+    def _explicit_run_inputs(
+        cls,
+        video_path: Path | Sequence[Path] | None,
+        brief: str | None,
+        constraints: list[str] | None,
+        target_duration_s: float | None,
+        music_index_path: Path | None,
+    ) -> tuple[list[Path], str, list[str], float, Path | None]:
+        if video_path is None:
+            raise ValueError("At least one source video is required")
+        paths = cls._normalize_video_paths(video_path)
+        if brief is None or not brief.strip():
+            raise ValueError("brief cannot be empty")
+        duration = 60.0 if target_duration_s is None else target_duration_s
+        if duration <= 0:
+            raise ValueError("target_duration_s must be positive")
+        return (
+            paths,
+            brief,
+            list(constraints or []),
+            duration,
+            music_index_path.resolve() if music_index_path is not None else None,
+        )
+
+    @classmethod
+    def _resume_run_inputs(
+        cls,
+        previous_values: dict[str, object],
+        video_path: Path | Sequence[Path] | None,
+        brief: str | None,
+        constraints: list[str] | None,
+        target_duration_s: float | None,
+        music_index_path: Path | None,
+    ) -> tuple[list[Path], str, list[str], float, Path | None]:
+        raw_paths = previous_values.get("video_paths") or [
+            previous_values.get("video_path")
+        ]
+        previous_paths = [Path(path) for path in raw_paths if path is not None]
+        if video_path is not None:
+            provided = cls._normalize_video_paths(video_path)
+            if provided != previous_paths:
+                raise ValueError("Resume requires the original source video")
+        previous_brief = str(previous_values.get("brief", ""))
+        if brief is not None and brief != previous_brief:
+            raise ValueError("Resume requires the original brief")
+        previous_constraints = list(previous_values.get("constraints", []))
+        if constraints is not None and list(constraints) != previous_constraints:
+            raise ValueError("Resume requires the original constraints")
+        previous_duration = float(previous_values.get("target_duration_s", 0.0))
+        if target_duration_s is not None and float(target_duration_s) != (
+            previous_duration
+        ):
+            raise ValueError("Resume requires the original target duration")
+        if music_index_path is not None:
+            resolved_music: Path | None = music_index_path.resolve()
+        elif previous_values.get("music_index_path"):
+            resolved_music = Path(str(previous_values["music_index_path"]))
+        else:
+            resolved_music = None
+        return (
+            previous_paths,
+            previous_brief,
+            previous_constraints,
+            previous_duration,
+            resolved_music,
+        )
+
+    @staticmethod
+    def _initial_state(
+        project_id: str,
+        video_paths: list[Path],
+        brief: str,
+        constraints: list[str],
+        target_duration_s: float,
+        music_index_path: Path | None,
+    ) -> WorkflowState:
+        first_video = str(video_paths[0])
+        return {
+            "project_id": project_id,
+            "video_path": first_video,
+            "video_paths": [str(path) for path in video_paths],
+            "brief": brief,
+            "constraints": constraints,
+            "target_duration_s": target_duration_s,
+            "music_index_path": (
+                str(music_index_path) if music_index_path is not None else None
+            ),
+            "artifacts": {"source-video": first_video},
+            "statuses": {},
+            "task_results": {},
+            "current_stage": "",
+            "error": None,
+            "review_passed": False,
+            "run_attempt": 1,
+            "revision_count": 0,
+            "revision_dir": None,
+            "revision_beats": [],
+            "revision_target": None,
+        }
 
     @staticmethod
     def _normalize_state(state: WorkflowState) -> WorkflowState:
@@ -283,17 +398,20 @@ class DirectorWorkflow:
     async def _footage(self, state: WorkflowState) -> WorkflowState:
         if self._stage_completed(state, "footage"):
             return {}
+        video_paths = [
+            Path(path) for path in state.get("video_paths") or [state["video_path"]]
+        ]
         task = self._task(
             state,
             "footage",
             AgentRole.FOOTAGE_ANALYST,
-            "Index the source video and build a citation-backed story hierarchy.",
-            [self._ref(state, "source-video")],
+            "Index the source video(s) and build a citation-backed story hierarchy.",
+            [ArtifactRef(name="source-video", path=path) for path in video_paths],
             "A searchable video index and story summary.",
         )
         result = await self.director.run_footage_task(
             task,
-            Path(state["video_path"]),
+            video_paths,
             self.artifacts_dir,
         )
         return self._record(state, "footage", result)
@@ -322,6 +440,29 @@ class DirectorWorkflow:
     async def _narration(self, state: WorkflowState) -> WorkflowState:
         if self._stage_completed(state, "narration"):
             return {}
+        revision_dir = state.get("revision_dir")
+        if revision_dir is not None and state.get("revision_target") == "narration":
+            revision_path = Path(revision_dir)
+            storyboard_ref = revision_path / "narration-storyboard.json"
+            if not storyboard_ref.is_file():
+                storyboard_ref = self._ref(state, "storyboard").path
+            task = self._task(
+                state,
+                "narration",
+                AgentRole.NARRATION,
+                (
+                    "Re-synthesize narration after review flagged voice or audio "
+                    "issues; use the reviewer guidance on the storyboard."
+                ),
+                [
+                    ArtifactRef(name="storyboard", path=storyboard_ref),
+                    self._ref(state, "grounding-manifest"),
+                    self._ref(state, "sound-plan"),
+                ],
+                "A refreshed narration manifest for the revised edit.",
+            )
+            result = await self.director.run_narration_task(task, revision_path)
+            return self._record(state, "narration", result)
         task = self._task(
             state,
             "narration",
@@ -406,13 +547,30 @@ class DirectorWorkflow:
                     "revised grounding must cover exactly the affected beats"
                 )
             expected = {clip.beat_id for clip in old.clips}
-            clips = [clip for clip in old.clips if clip.beat_id not in affected]
-            clips.extend(patch.clips)
-            clips.sort(key=lambda clip: (clip.source_range.start_s, clip.shot_id))
-            if {clip.beat_id for clip in clips} != expected:
+            merged_clips = []
+            for clip in old.clips:
+                if clip.beat_id in affected:
+                    merged_clips.extend(
+                        candidate
+                        for candidate in patch.clips
+                        if candidate.beat_id == clip.beat_id
+                    )
+                else:
+                    merged_clips.append(clip)
+            # Patches may cover only the affected beats; keep beat order without
+            # imposing one global timestamp order across different source videos.
+            order = {
+                beat_id: index
+                for index, beat_id in enumerate(
+                    dict.fromkeys(clip.beat_id for clip in old.clips)
+                )
+            }
+            merged_clips.sort(key=lambda clip: order[clip.beat_id])
+            if {clip.beat_id for clip in merged_clips} != expected:
                 raise ValueError(
                     "revised grounding must still cover every storyboard beat"
                 )
+            clips = merged_clips
             merged = GroundingManifest(
                 source_video=old.source_video,
                 clips=clips,
@@ -429,7 +587,16 @@ class DirectorWorkflow:
                 status="blocked",
                 summary=f"Grounding revision merge blocked: {exc}",
             )
-        return result
+        return result.model_copy(
+            update={
+                "output_artifacts": [
+                    ArtifactRef(
+                        name=artifact.name, path=revision_dir / artifact.path.name
+                    )
+                    for artifact in result.output_artifacts
+                ]
+            }
+        )
 
     async def _sound(self, state: WorkflowState) -> WorkflowState:
         if self._stage_completed(state, "sound"):
@@ -566,6 +733,15 @@ class DirectorWorkflow:
                 target = self.artifacts_dir / filename
                 shutil.copy2(source, target)
                 promoted[name] = str(target)
+        revised_narration = revision_dir / "narration" / "narration.json"
+        if revised_narration.is_file():
+            target_dir = self.artifacts_dir / "narration"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for audio in (revision_dir / "narration").glob("*.wav"):
+                shutil.copy2(audio, target_dir / audio.name)
+            target = target_dir / "narration.json"
+            shutil.copy2(revised_narration, target)
+            promoted["narration-manifest"] = str(target)
         return promoted
 
     @staticmethod
@@ -650,7 +826,18 @@ class DirectorWorkflow:
             return "stop"
         if report.passed or not report.issues:
             return "stop"
+        if not any(
+            issue.kind in {"visual", "narration", "timing"} for issue in report.issues
+        ):
+            return "stop"
         return "revise"
+
+    @staticmethod
+    def _revision_target_route(state: WorkflowState) -> str:
+        target = state.get("revision_target")
+        if target in {"grounding", "narration", "editor"}:
+            return target
+        return "stop"
 
     async def _revise(self, state: WorkflowState) -> WorkflowState:
         artifacts = state["artifacts"]
@@ -666,9 +853,27 @@ class DirectorWorkflow:
         report = ReviewReport.model_validate_json(
             Path(artifacts["review"]).read_text(encoding="utf-8")
         )
-        affected = self._affected_beat_ids(timeline, report)
-        if not affected:
-            return {"error": "Revision blocked: review issues did not map to any beat."}
+        kind_targets = {
+            "visual": "grounding",
+            "narration": "narration",
+            "timing": "editor",
+        }
+        selected_kind = next(
+            (
+                kind
+                for kind in ("visual", "narration", "timing")
+                if any(issue.kind == kind for issue in report.issues)
+            ),
+            None,
+        )
+        if selected_kind is None:
+            return {"error": "Revision blocked: review issues have no actionable kind."}
+        target = kind_targets[selected_kind]
+        selected_issues = [
+            issue for issue in report.issues if issue.kind == selected_kind
+        ]
+        selected_report = report.model_copy(update={"issues": selected_issues})
+        affected = self._affected_beat_ids(timeline, selected_report)
         count = int(state.get("revision_count", 0)) + 1
         revision_dir = self.artifacts_dir / "revisions" / f"{count:02d}"
         if revision_dir.exists():
@@ -676,51 +881,66 @@ class DirectorWorkflow:
         revision_dir.mkdir(parents=True)
         if count == 1:
             self._save_original_artifacts(revision_dir.parent / "00-original")
-        feedback = " ".join(issue.description.strip() for issue in report.issues)
-        revised_beats = []
-        for beat in storyboard.beats:
-            if beat.id not in affected:
-                continue
-            if feedback:
-                beat = beat.model_copy(
-                    update={
-                        "visual_intent": (
-                            f"{beat.visual_intent} Reviewer feedback: {feedback}"
-                        )
-                    }
-                )
-            revised_beats.append(beat)
-        revised_storyboard = storyboard.model_copy(
-            update={
-                "beats": revised_beats,
-                "full_narration": "".join(beat.narration for beat in revised_beats),
-            }
-        )
-        selected = set(affected)
-        segments = [
-            segment for segment in narration.segments if segment.beat_id in selected
-        ]
-        revised_narration = narration.model_copy(
-            update={
-                "segments": segments,
-                "duration_s": sum(segment.duration_s for segment in segments),
-                "target_duration_s": sum(
-                    segment.target_duration_s for segment in segments
-                ),
-            }
-        )
-        (revision_dir / "storyboard.json").write_text(
-            revised_storyboard.model_dump_json(indent=2) + "\n",
-            encoding="utf-8",
-        )
-        (revision_dir / "narration.json").write_text(
-            revised_narration.model_dump_json(indent=2) + "\n",
-            encoding="utf-8",
-        )
+        feedback = " ".join(issue.description.strip() for issue in selected_issues)
+        if target == "grounding":
+            revised_beats = []
+            for beat in storyboard.beats:
+                if beat.id not in affected:
+                    continue
+                if feedback:
+                    beat = beat.model_copy(
+                        update={
+                            "visual_intent": (
+                                f"{beat.visual_intent} Reviewer feedback: {feedback}"
+                            )
+                        }
+                    )
+                revised_beats.append(beat)
+            revised_storyboard = storyboard.model_copy(
+                update={
+                    "beats": revised_beats,
+                    "full_narration": "".join(beat.narration for beat in revised_beats),
+                }
+            )
+            selected = set(affected)
+            segments = [
+                segment for segment in narration.segments if segment.beat_id in selected
+            ]
+            revised_narration = narration.model_copy(
+                update={
+                    "segments": segments,
+                    "duration_s": sum(segment.duration_s for segment in segments),
+                    "target_duration_s": sum(
+                        segment.target_duration_s for segment in segments
+                    ),
+                }
+            )
+            (revision_dir / "storyboard.json").write_text(
+                revised_storyboard.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+            )
+            (revision_dir / "narration.json").write_text(
+                revised_narration.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+            )
+        elif target == "narration":
+            feedback_storyboard = storyboard.model_copy(
+                update={
+                    "narrative_angle": (
+                        f"{storyboard.narrative_angle} Reviewer feedback: {feedback}"
+                    )
+                }
+            )
+            (revision_dir / "narration-storyboard.json").write_text(
+                feedback_storyboard.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+            )
         (revision_dir / "revision.json").write_text(
             json.dumps(
                 {
                     "revision": count,
+                    "revision_target": target,
+                    "issue_kind": selected_kind,
                     "previous_review_summary": report.summary,
                     "issues": [
                         issue.model_dump(mode="json") for issue in report.issues
@@ -734,18 +954,18 @@ class DirectorWorkflow:
             encoding="utf-8",
         )
         statuses = dict(state.get("statuses", {}))
-        statuses.update(
-            {
-                "grounding": "pending",
-                "editor": "pending",
-                "render": "pending",
-                "review": "pending",
-            }
-        )
+        pending = {"editor", "render", "review"}
+        if target == "grounding":
+            pending.add("grounding")
+        elif target == "narration":
+            pending.add("narration")
+        for stage in pending:
+            statuses[stage] = "pending"
         return {
             "revision_count": count,
             "revision_dir": str(revision_dir),
             "revision_beats": affected,
+            "revision_target": target,
             "run_attempt": int(state.get("run_attempt", 1)) + 1,
             "statuses": statuses,
             "current_stage": "revision",

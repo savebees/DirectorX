@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -10,15 +11,26 @@ from typing import Any
 from directorx.core.models import VideoIndex
 
 
+def source_fingerprint(path: Path) -> str:
+    """Return a content hash that identifies this exact source video."""
+
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 @dataclass(frozen=True)
 class CacheDecision:
     video_name: str
     index_dir: Path
     cached_index: VideoIndex | None
+    fingerprint: str
 
 
 class VideoIndexCache:
-    """Look up indexes by source filename and keep their files together."""
+    """Keep source indexes apart by content fingerprint, not filename."""
 
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
@@ -27,31 +39,37 @@ class VideoIndexCache:
 
     def resolve(self, video_path: Path) -> CacheDecision:
         source = video_path.resolve()
-        video_name = source.name
+        fingerprint = source_fingerprint(source)
         registry = self._read_json(self.registry_path) or {}
-        index_dir = self.indexes_dir / video_name
-        registered_dir = registry.get(video_name, {}).get("index_dir")
+        index_dir = self.indexes_dir / fingerprint
+        registered_dir = registry.get(fingerprint, {}).get("index_dir")
         if registered_dir:
             index_dir = self.root / registered_dir
         cached = self._load_index(index_dir, source)
+        if cached is not None and cached.source_fingerprint != fingerprint:
+            cached = None
         return CacheDecision(
-            video_name=video_name,
+            video_name=source.name,
             index_dir=index_dir,
             cached_index=cached,
+            fingerprint=fingerprint,
         )
 
     def commit(self, video_path: Path, index: VideoIndex) -> Path:
         source = video_path.resolve()
         video_name = source.name
-        index_dir = self.indexes_dir / video_name
+        fingerprint = index.source_fingerprint or source_fingerprint(source)
+        index_dir = self.indexes_dir / fingerprint
         index_dir.mkdir(parents=True, exist_ok=True)
         index_path = index_dir / "index.json"
         self._write_json_atomic(index_path, index.model_dump(mode="json"))
 
         registry = self._read_json(self.registry_path) or {}
-        registry[video_name] = {
+        registry[fingerprint] = {
             "index_dir": str(index_dir.relative_to(self.root)),
             "index_version": index.index_version,
+            "video_name": video_name,
+            "video_path": str(source),
         }
         self._write_json_atomic(self.registry_path, registry)
         return index_path

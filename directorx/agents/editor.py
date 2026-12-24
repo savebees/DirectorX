@@ -63,8 +63,12 @@ class EditorAgent:
         grounding = GroundingManifest.model_validate(grounding)
         narration = NarrationManifest.model_validate(narration)
         SoundPlan.model_validate(sound)
-        if not grounding.source_video.is_file():
-            raise FileNotFoundError(grounding.source_video)
+        clip_sources = {
+            clip.source_video or grounding.source_video for clip in grounding.clips
+        }
+        for source in clip_sources:
+            if not source.is_file():
+                raise FileNotFoundError(source)
 
         beat_ids = [beat.id for beat in storyboard.beats]
         if not beat_ids or len(beat_ids) != len(set(beat_ids)):
@@ -85,17 +89,21 @@ class EditorAgent:
 
         clips_by_beat: dict[str, list[GroundedClip]] = defaultdict(list)
         shot_ids: set[str] = set()
-        starts: list[float] = []
+        last_start_by_source: dict[Path, float] = {}
         for clip in grounding.clips:
             if clip.shot_id in shot_ids:
                 raise ValueError(f"Grounding repeats shot id {clip.shot_id}")
             if clip.beat_id not in beat_ids:
                 raise ValueError(f"Grounding references unknown beat {clip.beat_id}")
             shot_ids.add(clip.shot_id)
-            starts.append(clip.source_range.start_s)
+            source = clip.source_video or grounding.source_video
+            previous = last_start_by_source.get(source)
+            if previous is not None and clip.source_range.start_s < previous:
+                raise ValueError(
+                    "Grounded clips must preserve source chronology per source"
+                )
+            last_start_by_source[source] = clip.source_range.start_s
             clips_by_beat[clip.beat_id].append(clip)
-        if starts != sorted(starts):
-            raise ValueError("Grounded clips must preserve source chronology")
         if set(clips_by_beat) != set(beat_ids):
             raise ValueError("Grounding must provide at least one clip per beat")
 

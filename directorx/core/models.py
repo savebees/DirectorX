@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -64,6 +64,7 @@ class SceneTags(BaseModel):
 class Scene(BaseModel):
     id: str
     source_range: TimeRange
+    source_video: Path | None = None
     caption: str
     short_summary: str = ""
     shots: list[Shot] = Field(default_factory=list)
@@ -84,6 +85,7 @@ class VideoIndex(BaseModel):
     scenes: list[Scene]
     index_version: int = 1
     search_db_path: Path | None = None
+    source_fingerprint: str | None = None
 
 
 class StorySequence(BaseModel):
@@ -260,6 +262,7 @@ class GroundingCandidate(BaseModel):
     source_range: TimeRange
     retrieval_score: float = Field(ge=0, le=1)
     proposal_range: TimeRange | None = None
+    source_video: Path | None = None
 
 
 class GroundingFrame(BaseModel):
@@ -295,6 +298,7 @@ class GroundedClip(BaseModel):
     beat_id: str
     source_scene_ids: list[str]
     source_range: TimeRange
+    source_video: Path | None = None
     target_duration_s: float = Field(gt=0)
     confidence: float = Field(ge=0, le=1)
     evidence_frame_ids: list[str]
@@ -365,8 +369,12 @@ class SoundPlan(BaseModel):
     selection_rationale: str
 
 
+ReviewIssueKind = Literal["visual", "narration", "timing", "general"]
+
+
 class ReviewIssue(BaseModel):
     timestamp_s: Seconds | None = None
+    kind: ReviewIssueKind = "general"
     description: str
 
 

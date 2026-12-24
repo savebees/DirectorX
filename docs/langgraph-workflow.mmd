@@ -19,10 +19,14 @@ flowchart TD
     E -->|blocked| STOP5([STOP])
     R -->|completed| V[Review Agent]
     R -->|blocked| STOP6([STOP])
-    V -->|passed| END([END])
-    V -->|failed with actionable issues and revision budget| REV[Revision Builder]
-    REV -->|flagged beats only| G
-    V -->|no budget or no actionable issues| STOP7([STOP])
+    V -->|deterministic checks or VLM passed| END([END])
+    V -->|visual issues| REV[Revision Builder]
+    V -->|narration issues| REV
+    V -->|timing issues| REV
+    REV -->|visual: flagged beats only| G
+    REV -->|narration: re-synthesis| N
+    REV -->|timing: editor only| E
+    V -->|no budget or no actionable kind| STOP7([STOP])
 
     classDef agent fill:#e8f1ff,stroke:#356ae6,stroke-width:1px,color:#102a56
     classDef gate fill:#fff4d6,stroke:#b7791f,stroke-width:1px,color:#5b3a00

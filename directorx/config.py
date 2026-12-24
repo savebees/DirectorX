@@ -117,6 +117,13 @@ class SoundConfig(BaseModel):
 
 class ReviewConfig(BaseModel):
     max_frames: int = Field(gt=0)
+    deterministic_checks: bool = True
+    black_frame_min_duration_s: float = Field(default=0.2, gt=0)
+    black_frame_pixel_threshold: float = Field(default=0.10, ge=0, le=1)
+    black_frame_picture_ratio: float = Field(default=0.98, ge=0, le=1)
+    silence_noise_db: float = Field(default=-50.0, le=0)
+    silence_min_duration_s: float = Field(default=0.35, gt=0)
+    duration_tolerance_s: float = Field(default=0.5, ge=0)
 
 
 class RenderConfig(BaseModel):

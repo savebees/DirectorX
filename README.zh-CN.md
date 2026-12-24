@@ -101,9 +101,11 @@ set +a
 
 较长的 brief 可以写入文件后使用 `--brief-file`；多个编辑要求可以重复传入 `--constraint`；用 `--project-id` 可以显式指定输出目录。项目 ID 对应不可覆盖的产物，因此重新生成时请使用新的 ID，不要复用已经完成的项目。
 
-每次运行也会写入 LangGraph 检查点。如果某个阶段被阻塞（例如临时性的服务请求失败），用相同参数重新执行命令并加上 `--resume`，即可从检查点继续：已完成阶段会被跳过，重试阶段会记录新的任务尝试。不加 `--resume` 复用项目 ID 会被拒绝。
+重复传入 `--video` 可以把多段源视频合并进同一条成片；片段会保留各自的源文件路径，时间线顺序按源视频的列出顺序排列。`directorx.cli.check` 同样支持重复 `--video` 预检多段源视频。素材索引按文件内容指纹缓存，因此同名文件或同名替换后的视频不会误用旧分镜结果。
 
-审核返回 `passed=false` 时，DirectorX 会按 issue 的时间戳映射回对应 beat，把这些审核反馈只加入受影响 beat 的视觉意图，再执行一轮 grounding -> editor -> render -> review。用 `--max-revisions` 控制轮数（默认 1，设为 0 即关闭）。每轮修订的输入和输出都保存在 `artifacts/<project>/revisions/` 下；修订版通过审核后，其产物会复制回顶层标准文件名，首版则归档到 `revisions/00-original/`。
+每次运行都会写入 LangGraph 检查点。如果某个阶段被阻塞（例如临时性的服务请求失败），用 `--project-id <id> --resume --checkpoint <同一次检查点>` 重新执行即可续跑；省略的源视频、brief、constraints、目标时长和音乐索引会从检查点恢复。已完成阶段会被跳过，重试阶段会记录新的任务尝试。不加 `--resume` 复用项目 ID 会被拒绝；带输入续跑时输入必须与原次一致。
+
+VLM 审核前，确定性的 FFmpeg 检查会检测黑帧、音频静音、缺失流以及成片与时间线的时长偏差；可在 `[review] deterministic_checks` 及各项阈值中关闭或调整。审核返回 `passed=false` 时，DirectorX 按 issue 的时间戳映射到 beat，并按 `kind` 分流修订：`visual` 只重新定位受影响的 beat，`narration` 重新合成旁白，`timing` 直接回到 editor。用 `--max-revisions` 控制轮数（默认 1，设为 0 关闭）。每轮修订的输入和输出保存在 `artifacts/<project>/revisions/`；修订版通过审核后，其产物会复制回顶层标准文件名，首版归档到 `revisions/00-original/`。
 
 ## 输出文件
 
@@ -127,7 +129,7 @@ artifacts/
     revisions/
 ```
 
-素材搜索缓存位于 `.video-index/`，包含每个源文件对应的 `index.json`、`search.sqlite3`、关键帧和阶段检查点。协调记录与 LangGraph 检查点单独保存，因此生成的清单可以直接查看或迁移。
+素材搜索缓存位于 `.video-index/`，按源文件内容指纹保存对应的 `index.json`、`search.sqlite3`、关键帧和阶段检查点。协调记录与 LangGraph 检查点单独保存，因此生成的清单可以直接查看或迁移。
 
 ## 配置说明
 

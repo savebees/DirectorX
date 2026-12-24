@@ -106,7 +106,10 @@ class OpenAICompatibleReviewModel:
         "whether it contains obvious visual errors, broken cuts, black frames, "
         "frozen frames, malformed crops, or corrupted overlays. Do not critique "
         "creative taste. Approve the video when there are no clear defects. Return "
-        "one typed review report."
+        "one typed review report. For every issue set kind to visual (picture, cut, "
+        "crop), narration (voice or audio), timing (duration or pacing), or "
+        "general (anything else). Set timestamp_s whenever a single moment can be "
+        "identified."
     )
 
     def __init__(
