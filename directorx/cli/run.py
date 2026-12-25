@@ -48,6 +48,7 @@ async def _run(args: argparse.Namespace) -> None:
         constraints=args.constraint,
         target_duration_s=args.target_duration,
         music_index_path=music_index,
+        music_track=args.music_track,
         resume=args.resume,
     )
     print(f"PROJECT_ID={state['project_id']}")
@@ -90,6 +91,13 @@ def parser() -> argparse.ArgumentParser:
         help="Target edit duration in seconds (default: 60.0)",
     )
     value.add_argument("--music-index", type=Path)
+    value.add_argument(
+        "--music-track",
+        help=(
+            "Choose a soundtrack by title, filename, or full path from the "
+            "ranked candidates; saved with the project and restored on resume"
+        ),
+    )
     value.add_argument(
         "--checkpoint",
         type=Path,

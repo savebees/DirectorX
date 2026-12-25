@@ -101,3 +101,83 @@ def test_edge_tts_configures_an_agent_selected_delivery() -> None:
     assert configured.rate == 160
     assert configured.pitch_hz == -10
     assert configured is not provider
+
+
+def test_edge_tts_stream_collects_word_boundaries(monkeypatch, tmp_path: Path) -> None:
+    import sys
+    import types
+
+    tts = EdgeSpeechTTS()
+    written: list[bytes] = []
+
+    class Communicator:
+        def __init__(self, text: str, voice: str, **kwargs: str) -> None:
+            self.text = text
+            self.voice = voice
+            self.kwargs = kwargs
+
+        def stream(self):
+            async def events():
+                yield {"type": "audio", "data": b"mp3-bytes"}
+                yield {
+                    "type": "WordBoundary",
+                    "text": "Hello",
+                    "offset": 1_000_000,
+                    "duration": 5_000_000,
+                }
+                yield {
+                    "type": "WordBoundary",
+                    "text": "world",
+                    "offset": 6_000_000,
+                    "duration": 4_000_000,
+                }
+
+            return events()
+
+    fake_module = types.ModuleType("edge_tts")
+    fake_module.Communicate = Communicator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "edge_tts", fake_module)
+
+    def fake_convert(source: Path, output: Path) -> None:
+        written.append(source.read_bytes())
+        output.write_bytes(b"wav")
+
+    monkeypatch.setattr(tts, "_convert_to_wav", fake_convert)
+    tts._edge_tts("Hello world", tmp_path / "speech.wav")
+    timings = tts.take_word_timings()
+
+    assert written == [b"mp3-bytes"]
+    assert [(item.text, item.start_s, item.end_s) for item in timings] == [
+        ("Hello", 0.1, 0.6),
+        ("world", 0.6, 1.0),
+    ]
+    assert tts.take_word_timings() == []
+
+
+def test_edge_tts_save_fallback_keeps_working_without_stream(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    tts = EdgeSpeechTTS()
+    saved: list[Path] = []
+
+    class SaveOnlyCommunicator:
+        def __init__(self, text: str, voice: str, **kwargs: str) -> None:
+            self.text = text
+
+        async def save(self, path: str) -> None:
+            Path(path).write_bytes(b"saved")
+            saved.append(Path(path))
+
+    fake_module = types.ModuleType("edge_tts")
+    fake_module.Communicate = SaveOnlyCommunicator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "edge_tts", fake_module)
+    tts._convert_to_wav = lambda source, output: output.write_bytes(source.read_bytes())  # type: ignore[method-assign]
+
+    tts._edge_tts("legacy", tmp_path / "speech.wav")
+
+    assert len(saved) == 1
+    assert (tmp_path / "speech.wav").read_bytes() == b"saved"
+    assert tts.take_word_timings() == []

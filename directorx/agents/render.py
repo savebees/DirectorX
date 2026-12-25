@@ -22,6 +22,7 @@ from directorx.core.models import (
     TimelineBeat,
 )
 from directorx.core.ports import RenderEngine
+from directorx.rendering.subtitles import build_subtitle_cues
 
 
 class RenderAgent:
@@ -230,15 +231,19 @@ class RenderAgent:
             if narration is None:
                 cursor_s += beat.duration_s
                 continue
-            start_s = cursor_s
-            end_s = start_s + min(narration.duration_s, beat.duration_s)
             text = narration.text.strip().replace("\r", " ").replace("\n", " ")
             if not text:
                 raise ValueError(f"Narration text is empty for {narration.beat_id}")
-            entries.append(
-                f"{len(entries) + 1}\n{cls._srt_timestamp(start_s)} --> "
-                f"{cls._srt_timestamp(end_s)}\n{text}\n"
-            )
+            # Build readable, punctuation-aware cues within this beat's visual
+            # span. Word timings from TTS, when present, anchor each cue.
+            for cue in build_subtitle_cues(narration):
+                start_s = min(cursor_s + cue.start_s, cursor_s + beat.duration_s)
+                end_s = min(cursor_s + cue.end_s, cursor_s + beat.duration_s)
+                start_s = min(start_s, max(cursor_s, end_s))
+                entries.append(
+                    f"{len(entries) + 1}\n{cls._srt_timestamp(start_s)} --> "
+                    f"{cls._srt_timestamp(end_s)}\n{cue.text}\n"
+                )
             cursor_s += beat.duration_s
         path.write_text("\n".join(entries), encoding="utf-8")
 

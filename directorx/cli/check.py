@@ -9,6 +9,7 @@ from pathlib import Path
 
 from directorx.config import AppConfig
 from directorx.rendering.fonts import choose_subtitle_font
+from directorx.services.providers import MUSIC_FILE_SUFFIXES, discover_music_files
 
 REQUIRED_PACKAGES = {
     "pydantic": "pydantic",
@@ -57,17 +58,12 @@ def _check(args: argparse.Namespace) -> int:
         failures.append(f"configured subtitle file does not exist: {subtitle}")
 
     music_dir = config.resolve(config.paths.music_dir)
-    music_files = (
-        [
-            path
-            for path in music_dir.rglob("*")
-            if path.is_file() and path.name != ".gitkeep"
-        ]
-        if music_dir.is_dir()
-        else []
-    )
+    music_files = discover_music_files(music_dir)
     if not music_files:
-        failures.append(f"music directory has no audio files: {music_dir}")
+        supported = ", ".join(sorted(MUSIC_FILE_SUFFIXES))
+        failures.append(
+            f"music directory has no supported audio files ({supported}): {music_dir}"
+        )
 
     for env_name in (config.vlm.api_key_env, config.llm.api_key_env):
         if not os.environ.get(env_name):

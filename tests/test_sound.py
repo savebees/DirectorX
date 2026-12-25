@@ -406,3 +406,144 @@ def test_director_cannot_submit_a_sound_result(tmp_path: Path) -> None:
 
     with pytest.raises(PermissionError):
         runtime.submit_result(AgentRole.DIRECTOR, result)
+
+
+def test_sound_retains_top_candidates_with_scores_and_tag_explanations(
+    tmp_path: Path,
+) -> None:
+    tracks = [
+        MusicTrack(
+            path=tmp_path / "m" / "dawn.mp3",
+            title="Dawn",
+            tags=["uneasy", "tense"],
+            duration_s=40,
+        ),
+        MusicTrack(
+            path=tmp_path / "m" / "night.mp3",
+            title="Night",
+            tags=["tense"],
+            duration_s=40,
+        ),
+        MusicTrack(
+            path=tmp_path / "m" / "plain.mp3", title="Plain", tags=[], duration_s=40
+        ),
+    ]
+    provider = FixedAudioTextEmbeddingProvider(
+        {
+            "dawn.mp3": [[1.0, 0.0]],
+            "night.mp3": [[0.8, 0.6]],
+            "plain.mp3": [[0.6, 0.8]],
+        }
+    )
+    # FixedMusicLibrary indexes files by basename; check candidates returned.
+    library = FixedMusicLibrary(tracks)
+
+    plan = asyncio.run(
+        SoundAgent(library, provider, candidate_limit=3).run(
+            _storyboard(), _narration(tmp_path)
+        )
+    )
+
+    assert [candidate.track.title for candidate in plan.candidates] == [
+        "Dawn",
+        "Night",
+        "Plain",
+    ]
+    assert [candidate.rank for candidate in plan.candidates] == [1, 2, 3]
+    assert [candidate.selected for candidate in plan.candidates] == [True, False, False]
+    assert plan.track.title == "Dawn"
+    assert set(plan.candidates[0].matched_tags) == {"tense", "uneasy"}
+    assert plan.candidates[1].matched_tags == ["tense"]
+    assert plan.candidates[1].tag_score == 6
+    assert plan.candidates[2].matched_tags == []
+    assert plan.candidates[0].match_score == pytest.approx(plan.match_score)
+    assert plan.tag_score == 24
+    assert plan.manual_override is False
+
+
+def test_sound_accepts_explicit_track_by_title_and_persists_override(
+    tmp_path: Path,
+) -> None:
+    tracks = _tracks(tmp_path)
+    provider = _provider()
+    plan = asyncio.run(
+        SoundAgent(FixedMusicLibrary(tracks), provider).run(
+            _storyboard(), _narration(tmp_path), selected_track="Long"
+        )
+    )
+
+    assert plan.track.title == "Long"
+    assert plan.manual_override is True
+    assert "explicitly selected" in plan.selection_rationale
+    assert plan.candidates[0].track.title == "Short"
+    assert plan.candidates[1].track.title == "Long"
+    assert plan.candidates[1].selected is True
+    assert plan.match_score == pytest.approx(0.0)
+
+
+def test_sound_rejects_unknown_explicit_track_and_accepts_path_in_index(
+    tmp_path: Path,
+) -> None:
+    tracks = _tracks(tmp_path)
+    index = MusicIndex(
+        model_name="fake-clap",
+        embedding_dimension=2,
+        entries=[
+            MusicIndexEntry(
+                track=track,
+                embedding=([0.0, 1.0] if track.title == "Long" else [1.0, 0.0]),
+                analysis_windows=[TimeRange(start_s=0, end_s=track.duration_s)],
+                model_name="fake-clap",
+            )
+            for track in tracks
+        ],
+    )
+    provider = FixedAudioTextEmbeddingProvider(
+        {}, text_embedding=[1.0, 0.0], model_name="fake-clap"
+    )
+    agent = SoundAgent(provider, candidate_limit=1)
+    storyboard = _storyboard()
+    narration = _narration(tmp_path)
+
+    with pytest.raises(ValueError, match="not found"):
+        asyncio.run(
+            agent.run(
+                storyboard,
+                narration,
+                index,
+                selected_track="Does not exist",
+            )
+        )
+    # Even a track beyond candidate_limit is valid when named explicitly by path.
+    plan = asyncio.run(
+        agent.run(
+            storyboard,
+            narration,
+            index,
+            selected_track=str(tracks[0].path),
+        )
+    )
+    assert plan.track.title == "Long"
+    assert plan.manual_override is True
+    assert [c.track.title for c in plan.candidates] == ["Short", "Long"]
+    assert [c.selected for c in plan.candidates] == [False, True]
+
+
+def test_sound_task_reads_music_track_constraint(tmp_path: Path) -> None:
+    storyboard_path, narration_path = _source_artifacts(tmp_path)
+    task = _task((storyboard_path, narration_path), "sound-manual")
+    task = task.model_copy(update={"constraints": ["music_track=Long"]})
+    runtime = CoordinationRuntime(tmp_path / "coordination")
+    runtime.delegate(AgentRole.DIRECTOR, task)
+    result = asyncio.run(
+        SoundAgent(FixedMusicLibrary(_tracks(tmp_path)), _provider()).run_task(
+            task, runtime, tmp_path / "artifacts"
+        )
+    )
+    plan = SoundPlan.model_validate_json(
+        (tmp_path / "artifacts" / "sound-plan.json").read_text(encoding="utf-8")
+    )
+    assert result.status == "completed"
+    assert plan.track.title == "Long"
+    assert plan.manual_override is True
+    assert "sound-plan" in [artifact.name for artifact in result.output_artifacts]

@@ -14,6 +14,7 @@ from .models import (
     NarrationDelivery,
     NarrationDraft,
     RenderPlan,
+    ReviewContext,
     ReviewIssue,
     ReviewReport,
     Scene,
@@ -97,6 +98,10 @@ class TextToSpeech(Protocol):
         """Write audio and return its measured duration in seconds."""
         ...
 
+    # Optional: providers may expose take_word_timings() returning word timing
+    # objects from the most recent synthesize call. Narration uses timings when
+    # present and falls back to proportional timing otherwise.
+
 
 class GroundingModel(Protocol):
     async def locate(
@@ -155,7 +160,11 @@ class ReviewFrameExtractor(Protocol):
 
 class ReviewModel(Protocol):
     async def inspect(
-        self, duration_s: float, frames: list[GroundingFrame]
+        self,
+        duration_s: float,
+        frames: list[GroundingFrame],
+        *,
+        context: ReviewContext | None = None,
     ) -> ReviewReport: ...
 
 

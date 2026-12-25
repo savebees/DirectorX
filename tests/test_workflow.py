@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -432,3 +433,98 @@ def test_run_accepts_several_source_videos_and_passes_all_to_footage(
 
     assert state["statuses"]["review"] == "completed"
     assert seen == [[first.resolve(), second.resolve()]]
+
+
+def test_workflow_sound_task_receives_music_track_override(tmp_path: Path) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    director = FakeDirector(tmp_path / "coordination")
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+
+    state = asyncio.run(
+        workflow.run(
+            project_id="music-override",
+            video_path=video,
+            brief="Choose a track manually",
+            music_track="Night Theme",
+        )
+    )
+
+    assert state["statuses"]["sound"] == "completed"
+    assert state["music_track"] == "Night Theme"
+    task_path = tmp_path / "coordination" / "tasks" / "music-override-sound.json"
+    task = json.loads(task_path.read_text(encoding="utf-8"))
+    assert "music_track=Night Theme" in task["constraints"]
+    assert "music_track=Night Theme" not in director.task_inputs["render"]
+
+
+def test_workflow_resume_restores_music_track_and_rejects_changes(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    director = FakeDirector(tmp_path / "coordination", blocked_stage="render")
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+    first = asyncio.run(
+        workflow.run(
+            project_id="music-resume",
+            video_path=video,
+            brief="Choose a track manually",
+            music_track="Dawn",
+        )
+    )
+    assert first["statuses"]["render"] == "blocked"
+    director.blocked_stage = None
+
+    resumed = asyncio.run(
+        workflow.run(
+            project_id="music-resume",
+            resume=True,
+        )
+    )
+    assert resumed["statuses"]["render"] == "completed"
+    assert resumed["music_track"] == "Dawn"
+    resumed_task = json.loads(
+        (
+            tmp_path / "coordination" / "tasks" / "music-resume-render-attempt-2.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "music_track=Dawn" not in resumed_task["constraints"]
+
+
+def test_workflow_resume_rejects_changed_music_track_before_completion(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"video")
+    director = FakeDirector(tmp_path / "coordination", blocked_stage="render")
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+    asyncio.run(
+        workflow.run(
+            project_id="music-resume-change",
+            video_path=video,
+            brief="Choose a track manually",
+            music_track="Dawn",
+        )
+    )
+
+    with pytest.raises(ValueError, match="music track selection"):
+        asyncio.run(
+            workflow.run(
+                project_id="music-resume-change",
+                music_track="Different",
+                resume=True,
+            )
+        )

@@ -53,6 +53,7 @@ class WorkflowState(TypedDict, total=False):
     constraints: list[str]
     target_duration_s: float
     music_index_path: str | None
+    music_track: str | None
     artifacts: Annotated[dict[str, str], _merge_dicts]
     statuses: Annotated[dict[str, str], _merge_dicts]
     task_results: Annotated[dict[str, dict], _merge_dicts]
@@ -179,6 +180,7 @@ class DirectorWorkflow:
         constraints: list[str] | None = None,
         target_duration_s: float | None = None,
         music_index_path: Path | None = None,
+        music_track: str | None = None,
         resume: bool = False,
     ) -> WorkflowState:
         if (
@@ -198,6 +200,7 @@ class DirectorWorkflow:
                 constraints,
                 target_duration_s,
                 music_index_path,
+                music_track,
             )
             self._ensure_project_memory(project_id, inputs[1], inputs[2])
             initial = self._initial_state(project_id, *inputs)
@@ -230,6 +233,7 @@ class DirectorWorkflow:
                     constraints,
                     target_duration_s,
                     music_index_path,
+                    music_track,
                 )
                 self._ensure_project_memory(project_id, inputs[1], inputs[2])
                 initial = self._initial_state(project_id, *inputs)
@@ -266,6 +270,7 @@ class DirectorWorkflow:
                 constraints,
                 target_duration_s,
                 music_index_path,
+                music_track,
             )
             self._ensure_project_memory(project_id, inputs[1], inputs[2])
             initial = self._initial_state(project_id, *inputs)
@@ -296,7 +301,8 @@ class DirectorWorkflow:
         constraints: list[str] | None,
         target_duration_s: float | None,
         music_index_path: Path | None,
-    ) -> tuple[list[Path], str, list[str], float, Path | None]:
+        music_track: str | None = None,
+    ) -> tuple[list[Path], str, list[str], float, Path | None, str | None]:
         if video_path is None:
             raise ValueError("At least one source video is required")
         paths = cls._normalize_video_paths(video_path)
@@ -311,6 +317,7 @@ class DirectorWorkflow:
             list(constraints or []),
             duration,
             music_index_path.resolve() if music_index_path is not None else None,
+            music_track.strip() if music_track and music_track.strip() else None,
         )
 
     @classmethod
@@ -322,7 +329,8 @@ class DirectorWorkflow:
         constraints: list[str] | None,
         target_duration_s: float | None,
         music_index_path: Path | None,
-    ) -> tuple[list[Path], str, list[str], float, Path | None]:
+        music_track: str | None = None,
+    ) -> tuple[list[Path], str, list[str], float, Path | None, str | None]:
         raw_paths = previous_values.get("video_paths") or [
             previous_values.get("video_path")
         ]
@@ -348,12 +356,16 @@ class DirectorWorkflow:
             resolved_music = Path(str(previous_values["music_index_path"]))
         else:
             resolved_music = None
+        previous_track = previous_values.get("music_track")
+        if music_track is not None and music_track.strip() != previous_track:
+            raise ValueError("Resume requires the original music track selection")
         return (
             previous_paths,
             previous_brief,
             previous_constraints,
             previous_duration,
             resolved_music,
+            previous_track,
         )
 
     @staticmethod
@@ -364,6 +376,7 @@ class DirectorWorkflow:
         constraints: list[str],
         target_duration_s: float,
         music_index_path: Path | None,
+        music_track: str | None = None,
     ) -> WorkflowState:
         first_video = str(video_paths[0])
         return {
@@ -376,6 +389,7 @@ class DirectorWorkflow:
             "music_index_path": (
                 str(music_index_path) if music_index_path is not None else None
             ),
+            "music_track": music_track,
             "artifacts": {"source-video": first_video},
             "statuses": {},
             "task_results": {},
@@ -617,6 +631,15 @@ class DirectorWorkflow:
             inputs,
             "A validated sound plan.",
         )
+        if state.get("music_track"):
+            task = task.model_copy(
+                update={
+                    "constraints": [
+                        *task.constraints,
+                        f"music_track={state['music_track']}",
+                    ]
+                }
+            )
         result = await self.director.run_sound_task(task, self.artifacts_dir)
         return self._record(state, "sound", result)
 
@@ -679,6 +702,7 @@ class DirectorWorkflow:
                 self._ref(state, "storyboard"),
                 self._ref(state, "narration-manifest"),
                 self._ref(state, "edit-timeline"),
+                self._ref(state, "sound-plan"),
             ],
             "A validated visual and narrative review report.",
         )

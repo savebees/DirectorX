@@ -8,7 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from directorx.core.models import GroundingFrame, ReviewReport
+from directorx.core.models import GroundingFrame, ReviewContext, ReviewReport
 from directorx.services.structured_output import (
     StructuredOutputMode,
     request_structured_output,
@@ -149,19 +149,27 @@ class OpenAICompatibleReviewModel:
         )
 
     async def inspect(
-        self, duration_s: float, frames: list[GroundingFrame]
+        self,
+        duration_s: float,
+        frames: list[GroundingFrame],
+        *,
+        context: ReviewContext | None = None,
     ) -> ReviewReport:
         if not frames:
             raise ValueError("Review requires at least one video frame")
         frame_index = ", ".join(
             f"{frame.id}={frame.timestamp_s:.3f}s" for frame in frames
         )
+        context_text = ""
+        if context is not None:
+            context_text = "\n" + context.to_prompt() + "\n"
         content: list[dict[str, Any]] = [
             {
                 "type": "text",
                 "text": (
                     f"Finished video duration: {duration_s:.2f}s\n"
-                    f"Frame index: {frame_index}\n\n"
+                    f"Frame index: {frame_index}\n"
+                    f"{context_text}\n"
                     "Review the sampled frames as one finished edit. Decide whether "
                     "the narrative appears complete and flows naturally from start "
                     "to finish. Report only clear errors. Return passed=true and an "

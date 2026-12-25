@@ -29,6 +29,7 @@ from directorx.core.models import (
     StoryAct,
     StorySequence,
     StorySummary,
+    SubtitleWordTiming,
     VideoIndex,
     VoiceProfile,
 )
@@ -1388,6 +1389,7 @@ class EdgeSpeechTTS:
         self.language = language
         self.max_retries = max_retries
         self.retry_delay_s = retry_delay_s
+        self._last_word_timings: list[SubtitleWordTiming] = []
 
     def voice_profiles(self) -> list[VoiceProfile]:
         catalog = self._VOICE_CATALOGS.get(self.language)
@@ -1416,8 +1418,15 @@ class EdgeSpeechTTS:
     async def synthesize(self, text: str, output_path: Path) -> float:
         return await asyncio.to_thread(self._synthesize_sync, text, output_path)
 
+    def take_word_timings(self) -> list[SubtitleWordTiming]:
+        """Return word timings from the latest synthesis and clear the buffer."""
+        timings = list(self._last_word_timings)
+        self._last_word_timings = []
+        return timings
+
     def _synthesize_sync(self, text: str, output_path: Path) -> float:
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._last_word_timings = []
         for attempt in range(self.max_retries + 1):
             try:
                 self._edge_tts(text, output_path)
@@ -1444,7 +1453,33 @@ class EdgeSpeechTTS:
                     pitch=self._edge_pitch(),
                     volume=self._edge_volume(),
                 )
-                await communicator.save(str(source))
+                events = getattr(communicator, "stream", None)
+                if callable(events):
+                    words = []
+                    with source.open("wb") as stream:
+                        async for chunk in events():
+                            if chunk.get("type") == "audio":
+                                stream.write(chunk["data"])
+                            elif chunk.get("type") == "WordBoundary":
+                                word_text = str(chunk.get("text") or "").strip()
+                                if not word_text:
+                                    continue
+                                start_s = float(chunk.get("offset", 0)) / 10_000_000
+                                end_s = (
+                                    start_s
+                                    + float(chunk.get("duration", 0)) / 10_000_000
+                                )
+                                words.append(
+                                    SubtitleWordTiming(
+                                        text=word_text,
+                                        start_s=max(0.0, start_s),
+                                        end_s=max(start_s + 0.001, end_s),
+                                    )
+                                )
+                    self._last_word_timings = words
+                else:
+                    # Compatibility with edge-tts releases providing only save().
+                    await communicator.save(str(source))
 
             asyncio.run(save())
             self._convert_to_wav(source, output_path)
@@ -1484,6 +1519,35 @@ class EdgeSpeechTTS:
         return f"{self.volume_percent:+d}%"
 
 
+MUSIC_FILE_SUFFIXES = frozenset(
+    {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff"}
+)
+
+
+def discover_music_files(directory: Path) -> list[Path]:
+    """Return supported music files recursively in a stable order.
+
+    Hidden folders, cache directories, and hidden files are ignored. The same
+    discovery function is used by preflight checks and by index construction,
+    so both layers accept exactly the same music library.
+    """
+    if not directory.is_dir():
+        return []
+    paths: list[Path] = []
+    for path in directory.rglob("*"):
+        if not path.is_file():
+            continue
+        if path.name.startswith("."):
+            continue
+        relative = path.relative_to(directory)
+        if any(part.startswith(".") for part in relative.parts[:-1]):
+            continue
+        if path.suffix.lower() not in MUSIC_FILE_SUFFIXES:
+            continue
+        paths.append(path)
+    return sorted(paths, key=lambda item: item.as_posix())
+
+
 class DirectoryMusicLibrary:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
@@ -1491,11 +1555,7 @@ class DirectoryMusicLibrary:
     async def tracks(self) -> list[MusicTrack]:
         if not self.directory.is_dir():
             raise NotADirectoryError(self.directory)
-        paths = sorted(
-            path
-            for path in self.directory.iterdir()
-            if path.suffix.lower() in {".mp3", ".wav", ".m4a", ".aac", ".flac"}
-        )
+        paths = discover_music_files(self.directory)
         if not paths:
             raise ValueError(f"No supported music files in {self.directory}")
         tracks = []

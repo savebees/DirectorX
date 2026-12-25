@@ -54,7 +54,7 @@ Provider settings, model choices, and media paths are configured in [`config.tom
 
 ### Requirements
 
-Use Python 3.11 or newer and install `ffmpeg` and `ffprobe` so both commands are available on `PATH`. A real run also needs one OpenAI-compatible VLM endpoint, one OpenAI-compatible LLM endpoint, and at least one `.mp3`, `.wav`, `.m4a`, `.aac`, or `.flac` file in `media/music/`. The first run may download CLIP, sentence-transformers, and CLAP checkpoints; Whisper is optional.
+Use Python 3.11 or newer and install `ffmpeg` and `ffprobe` so both commands are available on `PATH`. A real run also needs one OpenAI-compatible VLM endpoint, one OpenAI-compatible LLM endpoint, and at least one supported audio file (`.mp3`, `.wav`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.opus`, `.wma`, or `.aiff`) anywhere under `media/music/` (nested genre/artist folders are scanned recursively, hidden files are ignored by both `cli.check` and the index builder). The first run may download CLIP, sentence-transformers, and CLAP checkpoints; Whisper is optional.
 
 ### Install
 
@@ -81,7 +81,7 @@ set +a
 
 ### Prepare and run
 
-Put a source video in `media/videos/` (or import via the media library section below) and music files in `media/music/`. Before the first run, adjust the transcription section in `config.toml`: the checked-in example points to a sample subtitle path, so set `subtitle_path` to an existing sidecar, choose `provider = "embedded"` or `"whisper"`, or use `provider = "none"` when no transcript is available.
+Put a source video in `media/videos/` (or import via the media library section below) and music files in `media/music/`; subfolders such as `music/action/` and `music/ambient/` are discovered recursively. Before the first run, adjust the transcription section in `config.toml`: the checked-in example points to a sample subtitle path, so set `subtitle_path` to an existing sidecar, choose `provider = "embedded"` or `"whisper"`, or use `provider = "none"` when no transcript is available.
 
 Build the music index once, then run the workflow. The runner automatically discovers `artifacts/music-index.json` when `--music-index` is omitted:
 
@@ -101,11 +101,14 @@ Build the music index once, then run the workflow. The runner automatically disc
 
 Use `--brief-file` for a longer brief, `--constraint` more than once for editorial constraints, and `--project-id` to choose an explicit output directory. Project identifiers are immutable: use a new identifier for a new run instead of reusing a completed project.
 
+To choose a soundtrack yourself, add `--music-track "Track title"` (or a filename/full path from the shortlist) to `directorx.cli.run`; the choice is carried on the sound task, saved in the checkpoint, and restored on `--resume`. The sound plan keeps the top 3 candidates with rank, embedding match score, tag score, matched mood tags, and a `selected` flag, so you can review runner-ups and see why tags helped or did not apply. The track choice also survives a resume; changing it on resume is rejected.
+
 Pass `--video` more than once to combine several source videos into one edit; clips keep their own source path and final order follows the order you list the sources. `directorx.cli.check` accepts the same repeated `--video`. Footage indexes are cached by source content fingerprint, so two files with the same name (or a same-name replacement) never share stale scenes.
 
-Every run writes a LangGraph checkpoint. If a stage is blocked (for example by a transient provider error), rerun with `--project-id <id> --resume --checkpoint <same checkpoint>`; omitted videos, brief, constraints, target duration, and music index are restored from the checkpoint. Completed stages are skipped and retried stages record new task attempts. Reusing a project id without `--resume` is rejected; inputs supplied with `--resume` must match the original run.
+Generated subtitles split long beats at sentence and clause punctuation, wrap English at word boundaries and CJK by display width, and stay within each beat’s narration span; TTS word-boundary timings are stored on narration segments and reused after any safe tempo fitting so cue starts align to speech when available. Without word timings, proportional timing is used.
+ If a stage is blocked (for example by a transient provider error), rerun with `--project-id <id> --resume --checkpoint <same checkpoint>`; omitted videos, brief, constraints, target duration, and music index are restored from the checkpoint. Completed stages are skipped and retried stages record new task attempts. Reusing a project id without `--resume` is rejected; inputs supplied with `--resume` must match the original run.
 
-Before VLM review, deterministic FFmpeg checks inspect the rendered MP4 for black frames, audio silence, missing streams, and duration drift against the edit timeline. Toggle and tune them under `[review] deterministic_checks` and its thresholds. When review returns `passed=false`, DirectorX maps issue timestamps back to beats and routes by issue `kind`: `visual` re-grounds flagged beats, `narration` re-synthesizes narration, and `timing` returns directly to the editor. Control rounds with `--max-revisions` (default 1; use 0 to disable). Each round's inputs and outputs live under `artifacts/<project>/revisions/`; when a revised cut passes, its files are copied back to the canonical top-level names and the first cut is archived under `revisions/00-original/`.
+Before VLM review, deterministic FFmpeg checks inspect the rendered MP4 for black frames, audio silence, missing streams, and duration drift against the edit timeline. The VLM request also receives a compact beat-aligned edit context: each beat’s start/end, narrative intent, actual narration text (or silence), and a summary of selected music windows; this lets it flag mismatches between the storyboard, narration, and picture instead of judging frames alone. No raw timelines or full subtitles are sent. Toggle and tune deterministic checks under `[review] deterministic_checks` and its thresholds. When review returns `passed=false`, DirectorX maps issue timestamps back to beats and routes by issue `kind`: `visual` re-grounds flagged beats, `narration` re-synthesizes narration, and `timing` returns directly to the editor. Control rounds with `--max-revisions` (default 1; use 0 to disable). Each round's inputs and outputs live under `artifacts/<project>/revisions/`; when a revised cut passes, its files are copied back to the canonical top-level names and the first cut is archived under `revisions/00-original/`.
 
 ## Outputs
 

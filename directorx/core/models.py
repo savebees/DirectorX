@@ -209,12 +209,23 @@ class Storyboard(BaseModel):
     target_duration_s: float = Field(gt=0)
 
 
+class SubtitleWordTiming(BaseModel):
+    text: str = Field(min_length=1)
+    start_s: Seconds
+    end_s: Seconds
+
+    @property
+    def duration_s(self) -> float:
+        return self.end_s - self.start_s
+
+
 class NarrationSegment(BaseModel):
     beat_id: str
     text: str
     audio_path: Path
     target_duration_s: float = Field(gt=0)
     duration_s: float = Field(gt=0)
+    word_timings: list[SubtitleWordTiming] = Field(default_factory=list)
 
 
 class VoiceProfile(BaseModel):
@@ -360,6 +371,17 @@ class MusicIndex(BaseModel):
     entries: list[MusicIndexEntry]
 
 
+class MusicCandidate(BaseModel):
+    """One ranked soundtrack option, retained so an editor can inspect or pick it."""
+
+    rank: int = Field(ge=1)
+    track: MusicTrack
+    match_score: float = Field(ge=-1, le=1)
+    tag_score: float = 0.0
+    matched_tags: list[str] = Field(default_factory=list)
+    selected: bool = False
+
+
 class SoundPlan(BaseModel):
     track: MusicTrack
     target_duration_s: float = Field(gt=0)
@@ -367,6 +389,76 @@ class SoundPlan(BaseModel):
     gain_db: float = -23.0
     duck_under_voice_db: float = -9.0
     selection_rationale: str
+    tag_score: float = 0.0
+    matched_tags: list[str] = Field(default_factory=list)
+    candidates: list[MusicCandidate] = Field(default_factory=list)
+    manual_override: bool = False
+
+
+class ReviewBeatContext(BaseModel):
+    """Compact narrative/timeline context for one beat in VLM review."""
+
+    beat_id: str
+    start_s: float = Field(ge=0)
+    end_s: float = Field(ge=0)
+    story_purpose: str = ""
+    visual_intent: str = ""
+    narration: str = ""
+    sound_window: TimeRange | None = None
+
+
+class ReviewContext(BaseModel):
+    """Time-aligned editorial context supplied to the visual reviewer.
+
+    This is intentionally concise: per-beat text, not raw storyboards or
+    subtitles, and a single selected-track window summary. It is optional and
+    only produced when timeline/narrative artifacts accompany the rendered
+    video, preserving direct ReviewModel calls.
+    """
+
+    title: str = ""
+    logline: str = ""
+    narrative_angle: str = ""
+    beats: list[ReviewBeatContext] = Field(default_factory=list)
+    music_title: str | None = None
+    music_window_summary: str = ""
+    silence_windows: list[TimeRange] = Field(default_factory=list)
+
+    def to_prompt(self) -> str:
+        lines = ["Edit context for checking narrative and timing alignment:"]
+        if self.title or self.narrative_angle:
+            lines.append(
+                f"Title: {self.title or 'untitled'} | "
+                f"Angle: {self.narrative_angle or 'n/a'}"
+            )
+        if self.logline:
+            lines.append(f"Logline: {self.logline}")
+        for beat in self.beats:
+            lines.append(
+                f"- {beat.beat_id} [{beat.start_s:.2f}-{beat.end_s:.2f}s] "
+                f"visual: {beat.visual_intent or 'n/a'} | "
+                f"narration: {beat.narration or '(silent beat)'}"
+            )
+            if beat.story_purpose:
+                lines.append(f"  purpose: {beat.story_purpose}")
+        if self.music_title:
+            lines.append(f"Selected music: {self.music_title}")
+        if self.music_window_summary:
+            lines.append(f"Music windows: {self.music_window_summary}")
+        if self.silence_windows:
+            lines.append(
+                "Silence windows: "
+                + ", ".join(
+                    f"{window.start_s:.2f}-{window.end_s:.2f}s"
+                    for window in self.silence_windows
+                )
+            )
+        lines.append(
+            "Use this context only to flag clear mismatches between what is shown, "
+            "spoken, and heard. Do not require every beat's text to appear in "
+            "every frame."
+        )
+        return "\n".join(lines)
 
 
 ReviewIssueKind = Literal["visual", "narration", "timing", "general"]

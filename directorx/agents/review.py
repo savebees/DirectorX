@@ -16,8 +16,10 @@ from directorx.coordination import (
 from directorx.core.models import (
     EditTimeline,
     NarrationManifest,
+    ReviewContext,
     ReviewIssue,
     ReviewReport,
+    SoundPlan,
     Storyboard,
 )
 from directorx.core.ports import (
@@ -25,6 +27,7 @@ from directorx.core.ports import (
     ReviewModel,
     VideoQualityChecker,
 )
+from directorx.rendering.review_context import build_review_context
 from directorx.services.review import _probe_duration
 
 
@@ -56,14 +59,32 @@ class ReviewAgent:
         self.max_freeze_per_clip_s = max_freeze_per_clip_s
         self.quality_checker = quality_checker
 
-    async def run(self, video_path: Path, work_dir: Path) -> ReviewReport:
+    async def run(
+        self,
+        video_path: Path,
+        work_dir: Path,
+        *,
+        context: ReviewContext | None = None,
+    ) -> ReviewReport:
         duration_s = await asyncio.to_thread(_probe_duration, video_path)
         frames = await self.frame_extractor.extract(
             video_path, work_dir, max_frames=self.max_frames
         )
-        report = ReviewReport.model_validate(
-            await self.model.inspect(duration_s, frames)
-        )
+        if context is None:
+            report = ReviewReport.model_validate(
+                await self.model.inspect(duration_s, frames)
+            )
+        else:
+            try:
+                result = await self.model.inspect(duration_s, frames, context=context)
+            except TypeError as exc:
+                # Preserve lightweight/third-party ReviewModel implementations
+                # that predate optional context. Both the call and the fallback
+                # need to avoid double-counting a genuine error from inspect.
+                if "context" not in str(exc):
+                    raise
+                result = await self.model.inspect(duration_s, frames)
+            report = ReviewReport.model_validate(result)
         return report
 
     async def run_task(
@@ -79,9 +100,11 @@ class ReviewAgent:
             video_path = self._load_video(task)
             context = self._load_edit_context(task)
             expected_duration_s: float | None = None
+            review_context: ReviewContext | None = None
             if context is not None:
                 self._validate_edit_context(*context)
                 expected_duration_s = context[2].duration_s
+                review_context = build_review_context(*context)
             destination = artifacts_dir or self.artifacts_dir
             if destination is None:
                 raise ValueError("Review requires a configured artifacts directory")
@@ -105,7 +128,7 @@ class ReviewAgent:
                     issues=quality_issues,
                 )
             else:
-                report = await self.run(video_path, staging_dir)
+                report = await self.run(video_path, staging_dir, context=review_context)
             temporary = staging_dir / "review.json"
             temporary.write_text(
                 report.model_dump_json(indent=2) + "\n", encoding="utf-8"
@@ -154,7 +177,7 @@ class ReviewAgent:
     @staticmethod
     def _load_edit_context(
         task: TaskContext,
-    ) -> tuple[Storyboard, NarrationManifest, EditTimeline] | None:
+    ) -> tuple[Storyboard, NarrationManifest, EditTimeline, SoundPlan | None] | None:
         names = {"storyboard", "narration-manifest", "edit-timeline"}
         references = {
             artifact.name: artifact.path
@@ -167,6 +190,13 @@ class ReviewAgent:
             raise ValueError(
                 "Narrative review requires storyboard, narration, and edit timeline"
             )
+        sound_paths = [
+            artifact.path
+            for artifact in task.input_artifacts
+            if artifact.name == "sound-plan"
+        ]
+        if len(sound_paths) > 1:
+            raise ValueError("Narrative review accepts at most one sound plan")
         return (
             Storyboard.model_validate_json(
                 references["storyboard"].read_text(encoding="utf-8")
@@ -177,6 +207,9 @@ class ReviewAgent:
             EditTimeline.model_validate_json(
                 references["edit-timeline"].read_text(encoding="utf-8")
             ),
+            SoundPlan.model_validate_json(sound_paths[0].read_text(encoding="utf-8"))
+            if sound_paths
+            else None,
         )
 
     def _validate_edit_context(
@@ -184,7 +217,9 @@ class ReviewAgent:
         storyboard: Storyboard,
         narration: NarrationManifest,
         timeline: EditTimeline,
+        sound: SoundPlan | None = None,
     ) -> None:
+        del sound
         if not storyboard.full_narration.strip():
             raise ValueError("Narrative review requires continuous full narration")
         joined = "".join(beat.narration for beat in storyboard.beats)

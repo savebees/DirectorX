@@ -54,7 +54,7 @@ DirectorX 帮你把原始素材整理成一条可以分享的故事。从一个�
 
 ### 环境要求
 
-需要 Python 3.11 或更高版本，并确保 `ffmpeg`、`ffprobe` 已安装且位于 `PATH`。真实运行还需要一个 OpenAI 兼容的 VLM 服务、一个 OpenAI 兼容的 LLM 服务，以及 `media/music/` 中至少一份 `.mp3`、`.wav`、`.m4a`、`.aac` 或 `.flac` 音频文件。首次运行可能会下载 CLIP、sentence-transformers 和 CLAP 模型；只有使用 Whisper ASR 时才需要额外安装 Whisper 依赖。
+需要 Python 3.11 或更高版本，并确保 `ffmpeg`、`ffprobe` 已安装且位于 `PATH`。真实运行还需要一个 OpenAI 兼容的 VLM 服务、一个 OpenAI 兼容的 LLM 服务，以及 `media/music/` 下至少一份受支持的音频文件（`.mp3`、`.wav`、`.m4a`、`.aac`、`.flac`、`.ogg`、`.opus`、`.wma`、`.aiff`）。`music/action/`、`music/ambient/` 等子目录会被递归发现，隐藏文件忽略；`cli.check` 与索引构建使用同一发现规则。首次运行可能会下载 CLIP、sentence-transformers 和 CLAP 模型；只有使用 Whisper ASR 时才需要额外安装 Whisper 依赖。
 
 ### 安装
 
@@ -81,7 +81,7 @@ set +a
 
 ### 准备素材并运行
 
-把源视频放入 `media/videos/`，把音乐放入 `media/music/`。第一次运行前请先调整 `config.toml` 的转录配置：仓库内的示例指向一份示例字幕路径。你可以将 `subtitle_path` 改成真实存在的外挂字幕，选择 `provider = "embedded"` 或 `"whisper"`，没有转录时则使用 `provider = "none"`。
+把源视频放入 `media/videos/`，把音乐放入 `media/music/`（支持按 `action/`、`ambient/` 等子文件夹分类）。第一次运行前请先调整 `config.toml` 的转录配置：仓库内的示例指向一份示例字幕路径。你可以将 `subtitle_path` 改成真实存在的外挂字幕，选择 `provider = "embedded"` 或 `"whisper"`，没有转录时则使用 `provider = "none"`。
 
 先建立音乐索引，再执行工作流。未传入 `--music-index` 时，运行器会自动寻找 `artifacts/music-index.json`：
 
@@ -101,11 +101,14 @@ set +a
 
 较长的 brief 可以写入文件后使用 `--brief-file`；多个编辑要求可以重复传入 `--constraint`；用 `--project-id` 可以显式指定输出目录。项目 ID 对应不可覆盖的产物，因此重新生成时请使用新的 ID，不要复用已经完成的项目。
 
+想手动挑配乐时，在 `directorx.cli.run` 加 `--music-track "曲目标题"`（也可填文件名或完整路径，候选列表中的曲目均可）。选择会传入 sound 任务、写入检查点并在 `--resume` 时恢复；续跑时改动配乐选择会被拒绝。sound plan 保留前 3 名候选，包含排名、向量匹配分、标签分、命中的情绪标签与 `selected` 标记，便于回看第二名及理解标签加分。
+
 重复传入 `--video` 可以把多段源视频合并进同一条成片；片段会保留各自的源文件路径，时间线顺序按源视频的列出顺序排列。`directorx.cli.check` 同样支持重复 `--video` 预检多段源视频。素材索引按文件内容指纹缓存，因此同名文件或同名替换后的视频不会误用旧分镜结果。
 
-每次运行都会写入 LangGraph 检查点。如果某个阶段被阻塞（例如临时性的服务请求失败），用 `--project-id <id> --resume --checkpoint <同一次检查点>` 重新执行即可续跑；省略的源视频、brief、constraints、目标时长和音乐索引会从检查点恢复。已完成阶段会被跳过，重试阶段会记录新的任务尝试。不加 `--resume` 复用项目 ID 会被拒绝；带输入续跑时输入必须与原次一致。
+长 beat 的旁白会按句号、逗号和分句标点拆成多条字幕；英文在单词边界换行，中文按显示宽度换行，每条字幕停留在对应 beat 的旁白时间范围内。Edge TTS 的逐词时间戳保存在旁白段上，并在变速拟合后按比例修正；缺少词时间戳时按旁白时长等比例分配。
+如果某个阶段被阻塞（例如临时性的服务请求失败），用 `--project-id <id> --resume --checkpoint <同一次检查点>` 重新执行即可续跑；省略的源视频、brief、constraints、目标时长和音乐索引会从检查点恢复。已完成阶段会被跳过，重试阶段会记录新的任务尝试。不加 `--resume` 复用项目 ID 会被拒绝；带输入续跑时输入必须与原次一致。
 
-VLM 审核前，确定性的 FFmpeg 检查会检测黑帧、音频静音、缺失流以及成片与时间线的时长偏差；可在 `[review] deterministic_checks` 及各项阈值中关闭或调整。审核返回 `passed=false` 时，DirectorX 按 issue 的时间戳映射到 beat，并按 `kind` 分流修订：`visual` 只重新定位受影响的 beat，`narration` 重新合成旁白，`timing` 直接回到 editor。用 `--max-revisions` 控制轮数（默认 1，设为 0 关闭）。每轮修订的输入和输出保存在 `artifacts/<project>/revisions/`；修订版通过审核后，其产物会复制回顶层标准文件名，首版归档到 `revisions/00-original/`。
+VLM 审核前，确定性的 FFmpeg 检查会检测黑帧、音频静音、缺失流以及成片与时间线的时长偏差。VLM 请求同时会收到紧凑的 beat 对齐编辑上下文：每个 beat 的起止时间、叙事意图、实际旁白（或静音）、选中配乐的窗口摘要，便于发现画面、旁白与配乐错配，而不是只判断抽帧；不会发送原始时间线或完整字幕。确定性检查可在 `[review] deterministic_checks` 及各项阈值中关闭或调整。审核返回 `passed=false` 时，DirectorX 按 issue 的时间戳映射到 beat，并按 `kind` 分流修订：`visual` 只重新定位受影响的 beat，`narration` 重新合成旁白，`timing` 直接回到 editor。用 `--max-revisions` 控制轮数（默认 1，设为 0 关闭）。每轮修订的输入和输出保存在 `artifacts/<project>/revisions/`；修订版通过审核后，其产物会复制回顶层标准文件名，首版归档到 `revisions/00-original/`。
 
 ## 输出文件
 

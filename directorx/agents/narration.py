@@ -124,12 +124,17 @@ class NarrationAgent:
                 raise ValueError(f"TTS returned an invalid duration for {beat.id}")
             if not path.is_file() or path.stat().st_size == 0:
                 raise ValueError(f"TTS did not write usable audio for {beat.id}")
+            word_timings = []
+            take_timings = getattr(tts, "take_word_timings", None)
+            if callable(take_timings):
+                word_timings = list(take_timings())
             return NarrationSegment(
                 beat_id=beat.id,
                 text=beat.narration,
                 audio_path=path,
                 target_duration_s=beat.target_duration_s,
                 duration_s=duration,
+                word_timings=word_timings,
             )
 
         results = await asyncio.gather(
@@ -362,6 +367,20 @@ class NarrationAgent:
             stream.flush()
             os.fsync(stream.fileno())
 
+    @staticmethod
+    def _scale_word_timings(timings: list, factor: float) -> list:
+        if not timings:
+            return []
+        return [
+            timing.model_copy(
+                update={
+                    "start_s": timing.start_s * factor,
+                    "end_s": timing.end_s * factor,
+                }
+            )
+            for timing in timings
+        ]
+
     def _normalize_coverage(
         self,
         segments: list[NarrationSegment],
@@ -406,10 +425,14 @@ class NarrationAgent:
                 os.replace(temporary, segment.audio_path)
             finally:
                 temporary.unlink(missing_ok=True)
+            new_duration = self._probe_duration(segment.audio_path)
             normalized.append(
                 segment.model_copy(
                     update={
-                        "duration_s": self._probe_duration(segment.audio_path),
+                        "duration_s": new_duration,
+                        "word_timings": self._scale_word_timings(
+                            segment.word_timings, new_duration / segment.duration_s
+                        ),
                     }
                 )
             )
@@ -454,9 +477,15 @@ class NarrationAgent:
                 os.replace(temporary, segment.audio_path)
             finally:
                 temporary.unlink(missing_ok=True)
+            new_duration = self._probe_duration(segment.audio_path)
             fitted.append(
                 segment.model_copy(
-                    update={"duration_s": self._probe_duration(segment.audio_path)}
+                    update={
+                        "duration_s": new_duration,
+                        "word_timings": self._scale_word_timings(
+                            segment.word_timings, new_duration / segment.duration_s
+                        ),
+                    }
                 )
             )
         return fitted
@@ -527,9 +556,15 @@ class NarrationAgent:
                 os.replace(temporary, segment.audio_path)
             finally:
                 temporary.unlink(missing_ok=True)
+            new_duration = self._probe_duration(segment.audio_path)
             restored.append(
                 segment.model_copy(
-                    update={"duration_s": self._probe_duration(segment.audio_path)}
+                    update={
+                        "duration_s": new_duration,
+                        "word_timings": self._scale_word_timings(
+                            segment.word_timings, new_duration / segment.duration_s
+                        ),
+                    }
                 )
             )
         if sum(segment.duration_s for segment in restored) < minimum_s - 0.01:

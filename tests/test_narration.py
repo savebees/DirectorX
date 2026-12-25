@@ -193,7 +193,9 @@ def test_narration_skips_silent_visual_beats(tmp_path: Path) -> None:
     storyboard.beats[-1].narration = ""
     tts = FakeTTS()
 
-    segments = asyncio.run(NarrationAgent(tts).run(storyboard, tmp_path / "audio"))
+    segments = asyncio.run(
+        NarrationAgent(tts, auto_voice=False).run(storyboard, tmp_path / "audio")
+    )
 
     assert [segment.beat_id for segment in segments] == ["beat-1"]
     assert [text for text, _ in tts.calls] == ["The station should have been busy."]
@@ -353,3 +355,64 @@ def test_director_cannot_submit_a_narration_result(tmp_path: Path) -> None:
 
     with pytest.raises(PermissionError):
         runtime.submit_result(AgentRole.DIRECTOR, result)
+
+
+class TimedFakeTTS(FakeTTS):
+    def take_word_timings(self):
+        from directorx.core.models import SubtitleWordTiming
+
+        return [
+            SubtitleWordTiming(text="station", start_s=0.2, end_s=0.9),
+            SubtitleWordTiming(text="busy", start_s=0.9, end_s=1.4),
+        ]
+
+
+def test_narration_captures_word_timings_from_tts(tmp_path: Path) -> None:
+    storyboard = _storyboard()
+    storyboard.beats = storyboard.beats[:1]
+    tts = TimedFakeTTS({"The station should have been busy.": 1.4})
+
+    segments = asyncio.run(NarrationAgent(tts).run(storyboard, tmp_path / "audio"))
+
+    assert [t.text for t in segments[0].word_timings] == ["station", "busy"]
+    assert segments[0].word_timings[0].start_s == pytest.approx(0.2)
+    assert segments[0].word_timings[-1].end_s == pytest.approx(1.4)
+
+
+def test_word_timings_scale_with_tempo_fitting(tmp_path: Path) -> None:
+    from directorx.core.models import (
+        NarrationSegment,
+        SubtitleWordTiming,
+    )
+
+    segment = NarrationSegment(
+        beat_id="beat-1",
+        text="The station should have been busy.",
+        audio_path=tmp_path / "beat-1.wav",
+        target_duration_s=2.4,
+        duration_s=2.4,
+        word_timings=[
+            SubtitleWordTiming(text="The", start_s=0.2, end_s=0.6),
+            SubtitleWordTiming(text="station", start_s=0.6, end_s=1.6),
+        ],
+    )
+
+    class NoopAgent(NarrationAgent):
+        @staticmethod
+        def _probe_duration(path: Path) -> float:
+            return 1.9
+
+    def fake_run(args, **kwargs):
+        Path(args[-1]).write_bytes(b"retimed")
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr("directorx.agents.narration.subprocess.run", fake_run)
+    fitted = NoopAgent(FakeTTS(), max_voice_coverage=0.6)._fit_segment_windows(
+        [segment]
+    )
+    monkeypatch.undo()
+
+    assert fitted[0].duration_s == pytest.approx(1.9)
+    factor = 1.9 / 2.4
+    assert fitted[0].word_timings[0].start_s == pytest.approx(0.2 * factor)
+    assert fitted[0].word_timings[-1].end_s == pytest.approx(1.6 * factor)

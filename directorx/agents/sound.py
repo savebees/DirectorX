@@ -14,6 +14,7 @@ from directorx.coordination import (
     TaskResult,
 )
 from directorx.core.models import (
+    MusicCandidate,
     MusicIndex,
     MusicIndexEntry,
     MusicTrack,
@@ -41,7 +42,10 @@ class SoundAgent:
         gain_db: float = -23.0,
         duck_under_voice_db: float = -9.0,
         require_music_index: bool = False,
+        candidate_limit: int = 3,
     ) -> None:
+        if candidate_limit <= 0:
+            raise ValueError("candidate_limit must be positive")
         if analysis_window_s <= 0:
             raise ValueError("analysis_window_s must be positive")
         if analysis_windows_per_track <= 0:
@@ -56,12 +60,14 @@ class SoundAgent:
         self.gain_db = gain_db
         self.duck_under_voice_db = duck_under_voice_db
         self.require_music_index = require_music_index
+        self.candidate_limit = candidate_limit
 
     async def run(
         self,
         storyboard: Storyboard,
         narration: NarrationManifest,
         music_index: MusicIndex | None = None,
+        selected_track: str | None = None,
     ) -> SoundPlan:
         storyboard = Storyboard.model_validate(storyboard)
         narration = NarrationManifest.model_validate(narration)
@@ -73,7 +79,12 @@ class SoundAgent:
 
         if music_index is not None:
             return self._select_from_index(
-                music_index, query_embedding, query, narration.duration_s, mood_weights
+                music_index,
+                query_embedding,
+                query,
+                narration.duration_s,
+                mood_weights,
+                selected_track=selected_track,
             )
 
         if self.music_library is None:
@@ -105,21 +116,27 @@ class SoundAgent:
             )
             scored.append((similarity, tag_score, track, windows))
 
-        similarity, _, track, windows = min(
-            scored,
-            key=lambda item: (-item[0], -item[1], str(item[2].path)),
+        all_ranked = self._rank_candidates(
+            [
+                self._candidate(similarity, tag_score, track, mood_weights)
+                for similarity, tag_score, track, _windows in scored
+            ],
+            limit=len(scored),
         )
-        return SoundPlan(
-            track=track,
+        candidates = all_ranked[: self.candidate_limit]
+        chosen = self._choose_candidate(candidates, selected_track, all_ranked)
+        return self._build_plan(
+            chosen,
+            candidates,
             target_duration_s=narration.duration_s,
-            match_score=similarity,
-            gain_db=self.gain_db,
-            duck_under_voice_db=self.duck_under_voice_db,
-            selection_rationale=(
+            query=query,
+            rationale=(
                 "Selected the highest-scoring whole-edit music match from "
-                f"{len(tracks)} tracks using {len(windows)} sampled audio windows. "
-                f"Query: {query}"
+                f"{len(tracks)} tracks using "
+                f"{len(self._analysis_windows(chosen.track.duration_s))} "
+                "sampled audio windows."
             ),
+            manual_override=selected_track is not None,
         )
 
     async def run_task(
@@ -134,7 +151,10 @@ class SoundAgent:
 
         try:
             storyboard, narration, music_index = self._load_artifacts(task)
-            plan = await self.run(storyboard, narration, music_index)
+            requested_track = self._requested_track(task)
+            plan = await self.run(
+                storyboard, narration, music_index, selected_track=requested_track
+            )
             destination = artifacts_dir or self.artifacts_dir
             if destination is None:
                 raise ValueError("Sound requires a configured artifacts directory")
@@ -206,6 +226,7 @@ class SoundAgent:
         query: str,
         target_duration_s: float,
         mood_weights: dict[str, float],
+        selected_track: str | None = None,
     ) -> SoundPlan:
         if not music_index.entries:
             raise ValueError("Music index contains no tracks")
@@ -239,23 +260,158 @@ class SoundAgent:
                 if mood.casefold() in folded_tags
             )
             scored.append((similarity, tag_score, entry))
-        similarity, _, entry = min(
-            scored,
-            key=lambda item: (-item[0], -item[1], str(item[2].track.path)),
+        all_ranked = self._rank_candidates(
+            [
+                self._candidate(similarity, tag_score, entry.track, mood_weights)
+                for similarity, tag_score, entry in scored
+            ],
+            limit=len(scored),
         )
-        return SoundPlan(
-            track=entry.track,
+        candidates = all_ranked[: self.candidate_limit]
+        chosen = self._choose_candidate(candidates, selected_track, all_ranked)
+        return self._build_plan(
+            chosen,
+            candidates,
             target_duration_s=target_duration_s,
-            match_score=similarity,
-            gain_db=self.gain_db,
-            duck_under_voice_db=self.duck_under_voice_db,
-            selection_rationale=(
+            query=query,
+            rationale=(
                 "Selected the highest-scoring whole-edit music match from "
                 f"{len(entries)} eligible indexed tracks using "
-                f"{music_index.model_name}. "
-                f"Query: {query}"
+                f"{music_index.model_name}."
+            ),
+            manual_override=selected_track is not None,
+        )
+
+    @staticmethod
+    def _candidate(
+        similarity: float,
+        tag_score: float,
+        track: MusicTrack,
+        mood_weights: dict[str, float],
+    ) -> MusicCandidate:
+        folded_tags = {tag.casefold() for tag in track.tags}
+        matched = sorted(
+            (mood for mood in mood_weights if mood.casefold() in folded_tags),
+            key=lambda mood: (-mood_weights[mood], mood),
+        )
+        return MusicCandidate(
+            rank=1,
+            track=track,
+            match_score=similarity,
+            tag_score=tag_score,
+            matched_tags=matched,
+        )
+
+    def _rank_candidates(
+        self, scored: list[MusicCandidate], *, limit: int | None = None
+    ) -> list[MusicCandidate]:
+        ordered = sorted(
+            scored,
+            key=lambda item: (
+                -item.match_score,
+                -item.tag_score,
+                str(item.track.path),
             ),
         )
+        # An indexed API may need the full ranking to resolve an explicit pick
+        # beyond the shortlist; the default remains candidate_limit.
+        if limit is None:
+            limit = len(ordered)
+        return [
+            item.model_copy(update={"rank": index})
+            for index, item in enumerate(ordered[:limit], start=1)
+        ]
+
+    @staticmethod
+    def _choose_candidate(
+        candidates: list[MusicCandidate],
+        selected_track: str | None,
+        all_candidates: list[MusicCandidate] | None = None,
+    ) -> MusicCandidate:
+        if not candidates:
+            raise ValueError("No music candidates are available")
+        if selected_track is None or not selected_track.strip():
+            return candidates[0]
+        wanted = selected_track.strip()
+        # Explicit choice accepts a full path, a unique stem or a uniquely
+        # named title (the title returned by the ranking).
+        lowered = wanted.casefold()
+        pool = all_candidates or candidates
+        for candidate in pool:
+            choices = {
+                candidate.track.title.casefold(),
+                candidate.track.path.stem.casefold(),
+                str(candidate.track.path).casefold(),
+                candidate.track.path.as_posix().casefold(),
+            }
+            if lowered in choices:
+                return candidate
+        # An explicit path may point to any indexed track, including one just
+        # beyond the default shortlist.
+        available = ", ".join(
+            f"{candidate.rank}={candidate.track.title}" for candidate in candidates
+        )
+        raise ValueError(
+            f"Requested music track was not found: {selected_track!r}. "
+            f"Available candidates: {available}"
+        )
+
+    def _build_plan(
+        self,
+        chosen: MusicCandidate,
+        candidates: list[MusicCandidate],
+        *,
+        target_duration_s: float,
+        query: str,
+        rationale: str,
+        manual_override: bool,
+    ) -> SoundPlan:
+        # For a manual choice beyond the automatic shortlist, keep the chosen
+        # item as an extra candidate so the plan can always show the active
+        # track and its rank.
+        pool = list(candidates)
+        if all(item.rank != chosen.rank for item in pool):
+            pool.append(chosen)
+        marked = [
+            candidate.model_copy(update={"selected": candidate.rank == chosen.rank})
+            for candidate in pool
+        ]
+        selected = next(
+            candidate for candidate in marked if candidate.rank == chosen.rank
+        )
+        if manual_override:
+            reason = (
+                "Editor explicitly selected music candidate "
+                f"{selected.rank} ({selected.track.title!r}). "
+            )
+        else:
+            reason = rationale + " "
+        return SoundPlan(
+            track=selected.track,
+            target_duration_s=target_duration_s,
+            match_score=selected.match_score,
+            gain_db=self.gain_db,
+            duck_under_voice_db=self.duck_under_voice_db,
+            selection_rationale=f"{reason}Query: {query}",
+            tag_score=selected.tag_score,
+            matched_tags=selected.matched_tags,
+            candidates=marked,
+            manual_override=manual_override,
+        )
+
+    @staticmethod
+    def _requested_track(task: TaskContext) -> str | None:
+        """Read an editor's explicit music pick from task constraints.
+
+        Supported forms: ``music_id=<track-id>`` or ``music_track=<title|path>``.
+        """
+        for constraint in task.constraints:
+            for prefix in ("music_id=", "music_track="):
+                if constraint.startswith(prefix):
+                    value = constraint[len(prefix) :].strip()
+                    if value:
+                        return value
+        return None
 
     @staticmethod
     def _production_entries(entries: list[MusicIndexEntry]) -> list[MusicIndexEntry]:

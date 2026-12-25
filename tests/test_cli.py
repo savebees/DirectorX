@@ -119,3 +119,51 @@ def test_run_cli_refreshes_media_library_before_single_source_run(
     assert processed == [video.resolve()]
     assert captured["run"]["resume"] is False
     assert MediaLibrary(media_root).db_path.is_file()
+
+
+def test_cli_music_track_option_is_passed_to_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from directorx.cli import run as run_cli
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        Path("config.toml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    video = tmp_path / "movie.mp4"
+    video.write_bytes(b"video")
+    captured: dict[str, object] = {}
+
+    class FakeWorkflow:
+        def __init__(self, director, **kwargs):
+            pass
+
+        async def run(self, **kwargs):
+            captured.update(kwargs)
+            return {
+                "project_id": "music-pick",
+                "statuses": {},
+                "artifacts": {},
+            }
+
+    monkeypatch.setattr(run_cli, "create_director", lambda *a, **kw: object())
+    monkeypatch.setattr(run_cli, "DirectorWorkflow", FakeWorkflow)
+    args = run_cli.parser().parse_args(
+        [
+            "--config",
+            str(config_path),
+            "--video",
+            str(video),
+            "--project-id",
+            "music-pick",
+            "--brief",
+            "Brief",
+            "--music-track",
+            "Long",
+        ]
+    )
+    import asyncio
+
+    asyncio.run(run_cli._run(args))
+    assert captured["music_track"] == "Long"
+    assert captured["resume"] is False
