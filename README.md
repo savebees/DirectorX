@@ -116,6 +116,11 @@ The Quick start above makes one cut. The [user guide](docs/guide.md) covers the 
 - [Output files](docs/guide.md#output-files) — everything saved under `artifacts/<project>/`.
 - [Delivery checks](docs/guide.md#delivery-checks) — `--project` validation and a readable handoff report.
 - [Media library](docs/guide.md#media-library) — managed ingest, reference bins, schemas, sidecars, CSV, notes, annotations, and selects.
+- [Media workbench](docs/guide.md#media-workbench) — a local browser workspace for large libraries: browse, index, correct context, and collect clips into projects.
+
+```bash
+.venv/bin/python -m directorx.cli.workbench --config config.toml
+```
 
 ## Configuration
 
@@ -138,6 +143,7 @@ directorx/agents/         Director and specialist agents
 directorx/coordination/   Contracts, permissions, and context storage
 directorx/indexing/       Shot detection, captions, tags, and search
 directorx/media/          Catalog, metadata, annotations, and selects
+directorx/workbench/      Local browser workspace and HTTP API
 directorx/rendering/      Subtitles, review context, FFmpeg execution
 directorx/services/       LLM, VLM, TTS, music, and delivery adapters
 directorx/cli/            Operational commands

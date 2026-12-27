@@ -1,0 +1,438 @@
+'use strict';
+/* DirectorX media workspace: dependency-free ES2022, no build required. */
+const state = {
+  view: 'library', kind: undefined, tag: undefined, folder: undefined, status: undefined,
+  aiState: undefined, query: '', searchQuery: '', sort: 'recent', page: 1, pageSize: 32,
+  items: [], total: 0, pages: 1, overview: {}, projects: [], selections: [], loading: false,
+  selected: new Set(), activeProject: null, drawerAsset: null, drawerTimer: null, generation: 0,
+  searchGeneration: 0, health: {}, paused: false, lastSync: 0,
+};
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const main = $('#main');
+const content = $('#content');
+function icon(name, cls = '') { return `<svg class="${cls}" aria-hidden="true"><use href="#${name}"/></svg>`; }
+function esc(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function uid() { return window.crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`; }
+async function api(path, options = {}) {
+  const response = await fetch(path, { ...options, headers: {'Content-Type':'application/json', ...(options.headers || {})}, ...(options.body !== undefined ? {body: JSON.stringify(options.body)} : {}) });
+  let payload;
+  try { payload = await response.json(); } catch { throw new Error(`Server returned ${response.status}`); }
+  if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+  return payload;
+}
+function toast(message, error = false, timeout = 3400) {
+  const host = document.createElement('div');
+  host.className = 'toast-wrap';
+  const item = document.createElement('div');
+  item.className = `toast-item${error ? ' error' : ''}`;
+  item.innerHTML = `${icon(error ? 'warn' : 'check')}<span>${esc(message)}</span>`;
+  host.append(item); document.body.append(host);
+  setTimeout(() => item.remove(), timeout);
+  setTimeout(() => host.remove(), timeout + 350);
+}
+function fmtTime(s) {
+  if (s === null || s === undefined || !Number.isFinite(Number(s))) return '—';
+  const v = Math.round(Number(s)); if (v < 60) return `${v}s`;
+  const h = Math.floor(v / 3600), m = Math.floor((v % 3600) / 60), sec = v % 60;
+  return h ? `${h}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}` : `${m}:${String(sec).padStart(2,'0')}`;
+}
+function fmtSize(bytes) { if (!bytes) return '—'; const units = ['B','KB','MB','GB','TB']; const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024))); return `${(bytes / 1024**i).toFixed(i ? 1 : 0)} ${units[i]}`; }
+function fmtDate(iso) { if (!iso) return '—'; const d = new Date(iso); return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString(undefined, {day:'numeric',month:'short',year:'numeric'}); }
+function aiLabel(a) {
+  switch (a) {
+    case 'analyzed': return 'Facts indexed';
+    case 'queued': return 'Queued';
+    case 'running': return 'Indexing…';
+    case 'failed': return 'Needs attention';
+    default: return 'Not indexed';
+  }
+}
+function statusClass(a) { return ['analyzed','ready'].includes(a) ? 'ready' : a === 'running' ? 'running' : a === 'queued' ? 'queued' : a === 'failed' ? 'failed' : ''; }
+function assetFromCard(assetId) { return state.items.find(a => a.id === assetId) || state.activeProject?.assets?.find(a => a.id === assetId); }
+function badgeFor(asset) { return asset.media_kind || asset.kind; }
+function mediaCard(asset, {project = false} = {}) {
+  const selected = !project && state.selected.has(asset.id);
+  const wrap = document.createElement('article');
+  wrap.className = `media-card${selected ? ' selected' : ''}`; wrap.dataset.assetId = asset.id;
+  const view = document.createElement('button'); view.type = 'button'; view.className = 'thumb-button'; view.dataset.action = 'open'; view.setAttribute('aria-label', `Open ${asset.title}`);
+  const thumb = document.createElement('div'); thumb.className = 'thumb';
+  if (asset.has_thumbnail && asset.status === 'available') {
+    const image = document.createElement('img'); image.src = `/api/assets/${encodeURIComponent(asset.id)}/thumbnail`; image.alt = ''; image.loading = 'lazy'; image.addEventListener('error', () => { image.remove(); thumb.prepend(fallbackThumb(asset)); }); thumb.append(image);
+  } else { thumb.append(fallbackThumb(asset)); }
+  const type = document.createElement('span'); type.className = 'type'; type.textContent = asset.kind === 'video' ? 'VIDEO' : asset.kind === 'audio' ? 'AUDIO' : 'STILL'; thumb.append(type);
+  if (asset.duration_s !== null && asset.duration_s !== undefined && asset.kind !== 'image') { const duration = document.createElement('span'); duration.className = 'duration'; duration.textContent = fmtTime(asset.duration_s); thumb.append(duration); }
+  if (asset.status === 'offline') { const offline = document.createElement('div'); offline.className = 'offline'; offline.innerHTML = `${icon('warn')}<span>Media offline</span>`; thumb.append(offline); }
+  view.append(thumb);
+  if (!project) { const select = document.createElement('button'); select.type = 'button'; select.className = 'card-select'; select.dataset.action = 'select'; select.setAttribute('aria-label', selected ? `Deselect ${asset.title}` : `Select ${asset.title}`); select.setAttribute('aria-pressed', String(selected)); select.innerHTML = selected ? icon('check') : ''; wrap.append(select); }
+  if (project) { const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'project-add'; remove.dataset.action = 'unassign'; remove.setAttribute('aria-label', `Remove ${asset.title} from project`); remove.textContent = 'Remove'; wrap.append(remove); }
+  const title = document.createElement('button'); title.type = 'button'; title.className = 'media-title'; title.dataset.action = 'open'; title.textContent = asset.title; title.title = asset.title;
+  const ai = asset.ai_state || 'unanalyzed'; const info = document.createElement('div'); info.className = 'media-meta'; info.textContent = `${asset.kind === 'video' && asset.width ? `${asset.width}×${asset.height} · ` : ''}${asset.kind === 'audio' && asset.audio_channels ? `${asset.audio_channels}ch · ` : ''}${fmtSize(asset.size_bytes)}`;
+  wrap.append(view, title, info);
+  if (project) { const status = document.createElement('div'); status.className = 'media-status'; status.textContent = asset.tags.slice(0,3).join(' · ') || (asset.notes[0] || 'No tags yet'); wrap.append(status); }
+  else { const status = document.createElement('div'); status.className = `media-status ${statusClass(ai)}`; status.textContent = asset.status === 'offline' ? 'Offline · reconnect to use' : aiLabel(ai); wrap.append(status); }
+  return wrap;
+}
+function fallbackThumb(asset) {
+  const fallback = document.createElement('div'); fallback.className = `audio-thumb${asset.kind === 'video' || asset.kind === 'image' ? ' visual-fallback' : ''}`;
+  fallback.innerHTML = icon(asset.kind === 'audio' ? 'sliders' : 'film') + (asset.kind === 'audio' ? `<span>${esc((asset.codec || 'AUDIO').toUpperCase())} · ${esc(asset.audio_channels ? `${asset.audio_channels}ch` : 'sound')}</span>` : '');
+  return fallback;
+}
+function grid(assets, options = {}) {
+  const host = document.createElement('div'); host.className = 'media-grid'; host.id = 'mediaGrid';
+  assets.forEach(asset => host.append(mediaCard(asset, options))); return host;
+}
+function header(titleText, crumb, subtitle = '', actions = '') {
+  $('.main-header').innerHTML = `<div><div class="crumb">${esc(crumb)}</div><h1>${esc(titleText)}</h1>${subtitle ? `<div class="subline">${subtitle}</div>` : ''}</div><div class="header-actions">${actions}</div>`;
+  document.title = `${titleText} · DirectorX`;
+}
+function empty(message, subtext, actionHtml = '', iconName = 'film') {
+  const host = document.createElement('div'); host.className = 'empty'; host.innerHTML = `<div class="empty-visual">${icon(iconName)}</div><h2>${esc(message)}</h2><p>${esc(subtext)}</p><div class="empty-actions">${actionHtml}</div>`; return host;
+}
+function filtersSummary() {
+  const tags = [];
+  if (state.kind) tags.push([`kind`, `${state.kind} only`]);
+  if (state.tag) tags.push(['tag', `#${state.tag}`]);
+  if (state.folder) tags.push(['folder', state.folder]);
+  if (state.status) tags.push(['status', state.status]);
+  if (state.aiState) tags.push(['aiState', aiLabel(state.aiState)]);
+  return tags;
+}
+function activeFilters() {
+  const host = document.createElement('div'); host.className = 'active-filters'; host.hidden = !filtersSummary().length;
+  if (!filtersSummary().length) return host;
+  host.append(document.createTextNode('Showing'));
+  for (const [key, label] of filtersSummary()) { const chip = document.createElement('span'); chip.className = 'active-filter'; chip.append(document.createTextNode(label)); const button = document.createElement('button'); button.dataset.action = 'clear-filter'; button.dataset.filterKey = key; button.setAttribute('aria-label', `Remove ${label} filter`); button.innerHTML = icon('close'); chip.append(button); host.append(chip); }
+  const clear = document.createElement('button'); clear.className = 'link-button'; clear.dataset.action = 'clear-filters'; clear.textContent = 'Clear all'; host.append(clear); return host;
+}
+function renderLibraryShell() {
+  const title = state.folder ? (state.folder.split('/').pop() || 'Folder') : state.kind === 'audio' ? 'Audio' : state.kind === 'image' ? 'Images' : state.kind === 'video' ? 'Videos' : 'All media';
+  header(title, state.folder ? `LIBRARY / ${state.folder}` : 'LIBRARY', `<b>${state.total.toLocaleString()}</b> ${state.total === 1 ? 'item' : 'items'} in your library`, state.selected.size ? `<button class="button secondary small" data-action="analyze-selected">${icon('spark')} Index selected</button>` : '');
+  const bar = document.createElement('div'); bar.className = 'toolbar';
+  const searchLabel = document.createElement('label'); searchLabel.className = 'library-search'; searchLabel.innerHTML = icon('search'); const input = document.createElement('input'); input.type = 'search'; input.id = 'libraryFilter'; input.placeholder = 'Filter by file name, tag, or note'; input.value = state.query; input.autocomplete = 'off'; input.setAttribute('aria-label', 'Filter media in catalog'); searchLabel.append(input); bar.append(searchLabel);
+  [['video','Videos'],['audio','Audio'],['image','Images']].forEach(([kind,label]) => { const b = document.createElement('button'); b.className = `filter${state.kind === kind ? ' active' : ''}`; b.dataset.action = 'set-kind'; b.dataset.kind = kind; b.innerHTML = `${label}<span>${state.kind === kind ? '×' : ''}</span>`; bar.append(b); });
+  const right = document.createElement('div'); right.className = 'toolbar-right'; const action = document.createElement('button'); action.className = 'icon-button' + (state.selected.size ? ' active' : ''); action.dataset.action = 'toggle-select-all'; action.title = state.selected.size ? 'Clear selection' : 'Select visible page'; action.setAttribute('aria-label', action.title); action.innerHTML = state.selected.size ? icon('check') : icon('plus'); right.append(action);
+  const wrap = document.createElement('label'); wrap.className = 'select-wrap'; const sort = document.createElement('select'); sort.id = 'sortSelect'; sort.setAttribute('aria-label', 'Sort library'); [['recent','Latest added'],['oldest','Oldest added'],['title','A–Z title'],['duration','Longest'],['size','Largest file']].forEach(([value,label]) => { const opt = document.createElement('option'); opt.value = value; opt.textContent = label; opt.selected = state.sort === value; sort.append(opt); }); wrap.append(sort); right.append(wrap); right.insertAdjacentHTML('beforeend', icon('arrow')); console.assert(true); bar.append(right);
+  const shell = document.createElement('div'); shell.append(bar, activeFilters());
+  if (state.overview.failed && !state.aiState) { const warning=document.createElement('div'); warning.className='small-note'; warning.style.cssText='display:flex;align-items:center;gap:7px;margin:-6px 0 15px;color:var(--red)'; warning.innerHTML=icon('warn'); const text=document.createElement('span'); text.textContent=`${state.overview.failed} ${state.overview.failed===1?'clip needs':'clips need'} attention while indexing.`; const retry=document.createElement('button'); retry.className='link-button'; retry.dataset.action='retry-failed'; retry.textContent='Retry failed'; warning.append(text,retry); shell.append(warning); }
+  const status = document.createElement('div'); status.id = 'libraryResults';
+  if (state.loading) { const skeleton = document.createElement('div'); skeleton.className = 'media-grid'; skeleton.innerHTML = Array.from({length:8},() => '<div class="skeleton"></div>').join(''); status.append(skeleton); } else if (!state.items.length) {
+    if (state.query || filtersSummary().length) { status.append(empty('No clips match these filters', 'Try removing a filter, or switch to Smart search to describe what you are looking for.', `<button class="button secondary" data-action="clear-filters">Reset filters</button><button class="button primary" data-action="smart">${icon('spark')} Smart search</button>`, 'search')); }
+    else if (state.paused) { /* no-op */ }
+    else { status.append(empty('Bring in some footage', 'Register a field drive or work folder. Files stay where they are — DirectorX only adds a catalog, previews, and searchable context.', `<button class="button primary" data-action="import-path">${icon('folder')} Reference a folder</button>${state.overview.total ? '<button class="button secondary" data-action="refresh">Refresh library</button>' : ''}`, 'film')); }
+  } else {
+    status.append(grid(state.items));
+    if (state.pages > 1) { const page = document.createElement('div'); page.className = 'pagination'; page.innerHTML = `<button data-action="page" data-page="${state.page - 1}" ${state.page <= 1 ? 'disabled' : ''}>← Previous</button><span>Page ${state.page} of ${state.pages.toLocaleString()} · ${state.total.toLocaleString()} items</span><button data-action="page" data-page="${state.page + 1}" ${state.page >= state.pages ? 'disabled' : ''}>Next →</button>`; status.append(page); }
+  }
+  shell.append(status); content.replaceChildren(shell);
+  if (state.selected.size) shell.append(selectionBar());
+}
+function selectionBar() {
+  const bar = document.createElement('div'); bar.className = 'selection-bar'; bar.innerHTML = `<span class="selection-count">${state.selected.size}</span><span class="selection-hint">${state.selected.size === 1 ? 'clip selected' : 'clips selected'}</span><div class="selection-actions"><button class="button secondary small" data-action="clear-selection">Clear</button><button class="button secondary small" data-action="save-selection">${icon('spark')} Save selection</button>${state.overview.analyzed > 0 || state.items.some(a => !['analyzed','queued','running'].includes(a.ai_state)) ? `<button class="button secondary small" data-action="analyze-selected">Index selected</button>` : ''}<button class="button primary small" data-action="selection-to-project">${icon('layers')} Add to project ${icon('arrow')}</button></div>`; return bar;
+}
+async function loadLibrary({background = false} = {}) {
+  const generation = ++state.generation; if (!background) { state.loading = true; renderLibraryShell(); }
+  const params = new URLSearchParams({page: String(state.page),page_size: String(state.pageSize),sort: state.sort});
+  for (const key of ['kind','tag','folder','status','aiState','query']) { if (state[key]) params.set(key === 'aiState' ? 'ai_state' : key, state[key]); }
+  try {
+    const data = await api(`/api/assets?${params}`);
+    if (generation !== state.generation) return;
+    state.loading = false; state.items = data.items; state.total = data.total; state.pages = data.pages; state.overview = data.overview;
+    // A selected batch can span pages. Keep it until explicitly cleared.
+    renderLibraryShell(); renderSidebar(data.folders, data.tags); renderProjectCounts();
+  } catch (err) { state.loading = false; if (generation === state.generation) { content.innerHTML = ''; content.append(empty('Library could not be loaded', err.message, `<button class="button secondary" data-action="refresh">Try again</button>`, 'warn')); } }
+}
+function refreshCurrent(background = true) { if (state.view === 'library') loadLibrary({background}); else if (state.view === 'search' && state.searchQuery) runSearch(state.searchQuery, {background}); else if (state.view === 'projects') loadProjects(); else if (state.view === 'selections') loadSelections(); else if (state.view === 'project' && state.activeProject) loadProject(state.activeProject.id, {background}); updateSidebarSummary(); }
+function setView(view) {
+  state.view = view; state.page = 1; state.activeProject = null; state.selected.clear(); state.query = '';
+  $$('#mainNav .nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  if (view === 'library') { state.kind = undefined; state.tag = undefined; state.folder = undefined; state.status = undefined; state.aiState = undefined; loadLibrary(); }
+  else if (view === 'search') renderSearchShell(); else if (view === 'projects') loadProjects(); else if (view === 'selections') loadSelections();
+  syncQueryString();
+}
+function syncQueryString() {
+  const hash = state.view === 'project' && state.activeProject ? `#project/${encodeURIComponent(state.activeProject.id)}` : state.view === 'search' && state.searchQuery ? `#search/${encodeURIComponent(state.searchQuery)}` : `#${state.view}`;
+  if (location.hash !== hash) history.replaceState(null, '', hash);
+}
+function renderSidebar(folders, tags) {
+  const all = $('[data-count="all"]'); if (all) all.textContent = state.overview.total?.toLocaleString() || '0';
+  const fhost = $('#folders'); const currentFolders = folders || window.__folders || []; window.__folders = currentFolders; fhost.replaceChildren();
+  if (!currentFolders.length) fhost.innerHTML = '<span class="small-note" style="padding:0 9px;font-size:10px;color:var(--quiet)">Folders appear after import</span>';
+  currentFolders.slice(0,9).forEach(folder => { const b = document.createElement('button'); b.className = `folder-button${state.folder === folder.path ? ' active' : ''}`; b.dataset.action = 'set-folder'; b.dataset.folder = folder.path; b.style.paddingLeft = `${10 + Math.min(folder.depth,3)*8}px`; b.innerHTML = `${icon('folder')}<span>${esc(folder.name)}</span><span>${folder.count}</span>`; fhost.append(b); });
+  const tlist = $('#tagList'); tlist.replaceChildren(); const currentTags = tags || window.__tags || []; window.__tags = currentTags;
+  Object.entries(currentTags).slice(0,12).forEach(([tag,count]) => { const b = document.createElement('button'); b.className = 'tag-chip' + (state.tag === tag ? ' active' : ''); b.dataset.action = 'set-tag'; b.dataset.tag = tag; b.textContent = `${tag} ${count}`; tlist.append(b); });
+  if (!Object.keys(currentTags).length) tlist.innerHTML = '<span class="small-note" style="font-size:10px;color:var(--quiet)">Add tags as you review</span>';
+  renderActivity();
+}
+function renderActivity() {
+  const o = state.overview; const total = o.total || 0; const done = o.analyzed || 0; const queued = o.queued || 0; const failed = o.failed || 0;
+  const bg = $('#aiBadge'); bg.textContent = o.analyzed ? `${o.analyzed} ready` : 'Local';
+  $('#aiProgress').style.width = `${total ? Math.min(100, Math.round(done / total * 100)) : 0}%`;
+  $('#aiCaption').textContent = o.paused ? `Paused · ${queued} waiting` : queued ? `${done} ready · ${queued} queued${failed ? ` · ${failed} failed` : ''}` : failed ? `${failed} need attention` : done ? `${done} of ${total} clips have indexed facts` : `${total ? 'Click to index' : 'Nothing indexed yet'}`;
+}
+function updateSidebarSummary() { if (state.overview) renderActivity(); }
+async function loadProjects() { header('Projects', 'WORKSPACE', 'Collect sources, shape a brief, and move from search to a finished story.', `<button class="button primary" data-action="new-project">${icon('plus')} New project</button>`); content.innerHTML = '<div class="loading">Loading projects…</div>'; try { const data = await api('/api/projects'); state.projects = data.projects; $('#projectCount').textContent = data.projects.length || ''; renderProjects(); } catch (e) { content.innerHTML = `<div class="panel"><p>${esc(e.message)}</p></div>`; } }
+function renderProjects() {
+  if (!state.projects.length) { content.replaceChildren(empty('Start with a story', 'Create a project, then add the clips that belong in it. Your library stays ready for the next idea.', `<button class="button primary" data-action="new-project">${icon('plus')} New project</button>`, 'layers')); return; }
+  const host = document.createElement('div'); host.className = 'project-grid';
+  state.projects.forEach(project => { const b = document.createElement('button'); b.className = 'project-card'; b.dataset.action = 'open-project'; b.dataset.projectId = project.id; b.innerHTML = `${icon('layers','project-icon')}<h3>${esc(project.name)}</h3><p>${esc(project.brief || 'No brief yet')}</p><div class="project-card-footer"><span>${project.count} ${project.count === 1 ? 'clip' : 'clips'}</span><span>Updated ${esc(fmtDate(project.updated_at))}</span></div>`; host.append(b); });
+  content.replaceChildren(host);
+}
+function renderProjectCounts() { $('#selectionCount').textContent = state.selections.length || ''; }
+async function loadSelections() { header('Selections', 'WORKSPACE', 'Keep the strongest shots together, ready for a project or handoff.', ''); content.innerHTML = '<div class="loading">Loading selections…</div>'; try { const data = await api('/api/selections'); state.selections = data.selections; renderSelections(); renderProjectCounts(); } catch (e) { content.innerHTML = `<div class="panel"><p>${esc(e.message)}</p></div>`; } }
+function renderSelections() {
+  if (!state.selections.length) { content.replaceChildren(empty('No selections yet', 'Select a few clips in the library or from Smart search, then save them here to compare stronger options later.', `<button class="button primary" data-action="go-library">Browse library</button>`, 'spark')); return; }
+  const host = document.createElement('div'); host.className = 'project-grid';
+  state.selections.forEach(item => { const b = document.createElement('button'); b.className = 'project-card'; b.dataset.action = 'open-selection'; b.dataset.selectionId = item.id; b.innerHTML = `${icon('spark','project-icon')}<h3>${esc(item.title)}</h3><p>${esc(item.note || `${item.count} clips in this selection`)}</p><div class="project-card-footer"><span>${item.count} ${item.count === 1 ? 'clip' : 'clips'}</span><span>${esc(fmtDate(item.created_at))}</span></div>`; host.append(b); }); content.replaceChildren(host);
+}
+function renderSearchShell(results = null) {
+  $$('#mainNav .nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === 'search'));
+  header('Smart search', 'DISCOVER / AI SEARCH', '', '');
+  const panel = document.createElement('section'); panel.className = 'smart-hero';
+  panel.innerHTML = `<div class="smart-eyebrow">${icon('spark')} EXPLORE YOUR LIBRARY</div><h2>Describe the moment you need.</h2><div class="smart-search"><label class="smart-search-input">${icon('search')}<input type="search" id="smartQuery" placeholder="Try “interview with strong answer”, a tag, or a caption phrase…" autocomplete="off" aria-label="Search scenes, tags and transcripts"></label><button class="button primary" data-action="smart-search">${icon('spark')} Search</button></div><div class="smart-suggest"><span>Try</span>${['sunrise','interview','rain at night','slow motion','Strong answer'].map(text => `<button class="suggestion" data-action="suggest" data-query="${text}">${text}</button>`).join('')}</div>`;
+  const body = document.createElement('div'); body.id = 'searchResults';
+  if (state.searchQuery) { const searching = results === null; body.innerHTML = `<div class="search-note">Searching your library for “${esc(state.searchQuery)}”…</div>`; }
+  else { body.append(empty('Search what the library knows', 'Search titles, tags, notes, scene labels and transcripts. Each result shows its evidence. If a clip needs context, open it and add a correction.', '', 'search')); }
+  content.replaceChildren(panel, body);
+  const input = $('#smartQuery'); input.value = state.searchQuery; input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); runSearch(input.value); } });
+  if (results !== null) renderSearchResults(results);
+  $('#title').focus?.();
+}
+async function runSearch(query, {background = false} = {}) {
+  query = query.trim(); if (!query) return;
+  state.searchQuery = query; state.view = 'search'; syncQueryString();
+  $('.main-header .crumb').textContent = 'DISCOVER / AI SEARCH';
+  $$('#mainNav .nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === 'search'));
+  const box = $('#searchResults'); if (!box) { renderSearchShell(); }
+  const activeBox = $('#searchResults'); if (!background && activeBox) activeBox.innerHTML = `<div class="search-note">Searching your library for “${esc(query)}”…</div>`;
+  const gen = ++state.searchGeneration;
+  try { const data = await api(`/api/search?q=${encodeURIComponent(query)}&limit=48`); if (gen !== state.searchGeneration) return; state.searchResults = data; renderSearchResults(data); }
+  catch (e) { if (activeBox) activeBox.innerHTML = `<div class="form-error">${esc(e.message)}</div>`; }
+}
+function renderSearchResults(data) {
+  const box = $('#searchResults'); if (!box) return;
+  const head = document.createElement('div'); head.className = 'panel-top';
+  head.innerHTML = `<div><h2 style="font-size:14px;font-weight:500">Results for <span style="color:var(--accent)">“${esc(data.query)}”</span></h2><div class="small-note">${data.hits.length} ${data.hits.length === 1 ? 'match' : 'matches'}${data.lexical ? ' · keyword, tag and transcript search' : ''}</div></div>${data.hits.length ? `<button class="button secondary small" data-action="analyze-visible">${icon('spark')} Index results</button>` : ''}`;
+  if (!data.hits.length) { box.innerHTML = ''; box.append(head, empty('No match in your library yet', data.notes?.[0] || 'Add a human label to the clip if it should be found under this meaning.', `<button class="button secondary" data-action="go-library">Browse all media</button>`, 'search')); return; }
+  state.searchItems = data.hits;
+  const gridHost = grid(data.hits);
+  // Open/replacement buttons operate against search results as well as library items.
+  gridHost.querySelectorAll('[data-action="select"]').forEach(btn => { const card = btn.closest('.media-card'); if (!state.selected.has(card.dataset.assetId)) card.classList.remove('selected'); });
+  const whyItems = $$('.media-card', gridHost);
+  data.hits.forEach((hit, index) => { const why = document.createElement('div'); why.className = 'why'; hit.why?.slice(0,3).forEach(reason => { const chip = document.createElement('span'); chip.className = 'why-chip'; chip.title = reason.terms?.length ? `Matched: ${reason.terms.join(', ')}` : ''; chip.innerHTML = `<strong>${esc(reason.label)}</strong>${reason.terms?.length ? ` · ${esc(reason.terms.slice(0,2).join(', '))}` : ''}`; why.append(chip); }); whyItems[index]?.append(why); });
+  box.replaceChildren(head, gridHost);
+  if (state.selected.size) box.append(selectionBar());
+}
+function selectionIds() { return [...state.selected]; }
+function showModal(html, wide = false) {
+  closeModal(); const backdrop = document.createElement('div'); backdrop.className = 'modal-backdrop'; backdrop.id = 'modalBackdrop'; backdrop.innerHTML = `<section class="modal${wide ? ' wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="modalTitle">${html}</section>`; document.body.append(backdrop);
+  const focusable = backdrop.querySelector('input,textarea,select,button'); setTimeout(() => focusable?.focus(), 30);
+  backdrop.addEventListener('click', e => {
+    const actionTarget = e.target.closest('[data-action]');
+    if (actionTarget && !actionTarget.dataset.direct) {
+      e.preventDefault();
+      const { action } = actionTarget.dataset;
+      if (action === 'close-modal') closeModal();
+      else if (action === 'copy-command') copyCommand();
+      else if (action === 'toggle-analysis' || action === 'index-missing' || action === 'retry-failed' || action === 'assign-to-project') {
+        // Let the normal global action dispatcher handle data operations once.
+        actionRequest(actionTarget).catch(err => toast(err.message, true));
+      }
+      return;
+    }
+    if (e.target === backdrop) closeModal();
+  });
+  return backdrop;
+}
+function closeModal() { $('#modalBackdrop')?.remove(); }
+function openNewProject() {
+  showModal(`<div class="modal-head"><div><h2 id="modalTitle">New project</h2><p class="modal-sub">Give this edit a working title. You can change the brief later.</p></div><button class="icon-button" data-action="close-modal" aria-label="Close">${icon('close')}</button></div><form id="newProjectForm"><label class="field-label" for="projectName">Project name</label><input class="input" id="projectName" name="name" maxlength="100" required placeholder="Harbor after the storm" autocomplete="off"><div class="form-row"><label><span class="field-label">Target duration (seconds)</span><input class="input" id="projectTarget" name="duration" type="number" min="2" max="7200" value="60" required></label></div><label class="field-label" for="projectBrief">Creative brief <span style="color:var(--quiet)">· optional</span></label><textarea class="textarea" id="projectBrief" name="brief" maxlength="4000" placeholder="What story should the edit tell? What should viewers understand or feel?"></textarea><div id="formError" class="form-error" hidden></div><div class="modal-actions"><button type="button" class="button secondary" data-action="close-modal">Cancel</button><button class="button primary" type="submit">Create project ${icon('arrow')}</button></div></form>`);
+  $('#newProjectForm').addEventListener('submit', async e => { e.preventDefault(); const button = e.submitter || e.currentTarget.querySelector('button[type=submit]'); button.disabled = true; try { const project = await api('/api/projects', {method:'POST',body:{name:$('#projectName').value,brief:$('#projectBrief').value,target_duration_s:Number($('#projectTarget').value)}}); closeModal(); toast(`Project “${project.name}” created`); await openProject(project.id); } catch (err) { const eBox = $('#formError'); eBox.hidden = false; eBox.textContent = err.message; button.disabled = false; } });
+}
+async function openProject(projectId, {background = false} = {}) {
+  state.view = 'project'; state.activeProject = null; state.selected.clear(); $$('#mainNav .nav-item').forEach(b => b.classList.remove('active'));
+  if (!background) { header('Project', 'WORKSPACE / PROJECT', '', ''); content.innerHTML = '<div class="loading">Loading project…</div>'; }
+  try { const project = await api(`/api/projects/${encodeURIComponent(projectId)}`); state.activeProject = project; if (state.view !== 'project') return; syncQueryString(); renderProject(); }
+  catch (e) { if (!background) content.innerHTML = `<div class="panel"><p>${esc(e.message)}</p><button class="button secondary" data-action="go-projects">All projects</button></div>`; }
+}
+function renderProject() {
+  const p = state.activeProject; if (!p) return;
+  header(p.name, 'WORKSPACE / PROJECT', `${p.assets.length} ${p.assets.length === 1 ? 'clip' : 'clips'} in the project media bin`, `<button class="button secondary small" data-action="go-projects">${icon('back')} Projects</button><button class="button primary small" data-action="edit-project" id="editProjectButton">${icon('edit')} Edit brief</button>`);
+  const panel = document.createElement('div'); panel.className = 'project-brief';
+  panel.innerHTML = `<div><div class="brief-label">CREATIVE BRIEF</div><p>${esc(p.brief || 'No brief yet — add one to clarify the story direction.')}</p><div class="project-meta"><span>Target ${fmtTime(p.target_duration_s)}</span><span>${esc(fmtDate(p.updated_at))}</span></div></div>`;
+  const tools = document.createElement('div'); tools.className = 'project-toolbar';
+  const search = document.createElement('label'); search.className = 'library-search'; search.innerHTML = icon('search'); const input = document.createElement('input'); input.type='search'; input.id='projectFilter'; input.placeholder='Filter project clips'; input.value=state.projectQuery||''; input.setAttribute('aria-label','Filter project clips'); search.append(input); tools.append(search);
+  const count = document.createElement('span'); count.className='result-count'; count.textContent = `${state.selected.size ? `${state.selected.size} selected · ` : ''}${p.assets.length} ${p.assets.length === 1 ? 'clip' : 'clips'}`; tools.append(count);
+  const r = document.createElement('div'); r.className='right'; r.innerHTML = `<button class="button secondary small" data-action="go-library">${icon('plus')} Add from library</button><button class="button secondary small" data-action="save-selection">${icon('spark')} Save selection</button><button class="button primary small" data-action="project-prompt" ${p.assets.some(a => a.status !== 'available') ? 'disabled title="Reconnect offline clips first"' : ''}>${icon('play')} Build with DirectorX</button>`; tools.append(r);
+  const result = document.createElement('div'); result.id='projectResults'; const query=(state.projectQuery||'').toLowerCase(); const filtered=p.assets.filter(a => !query || `${a.title} ${a.tags.join(' ')} ${a.notes.join(' ')}`.toLowerCase().includes(query));
+  if (!p.assets.length) result.append(empty('This project needs footage', 'Go to the library and select the shots that should be available to this story. Search and browse both work.', `<button class="button primary" data-action="go-library">${icon('film')} Add clips from library</button>`, 'layers'));
+  else if (!filtered.length) result.append(empty('No clips match this filter', 'Clear the filter to see everything in the project.', `<button class="button secondary" data-action="clear-project-filter">Clear filter</button>`, 'search'));
+  else result.append(grid(filtered, {project:true}));
+  content.replaceChildren(panel, tools, result);
+  if (state.selected.size) content.append(selectionBar());
+}
+async function loadProject(projectId, {background = false} = {}) { await openProject(projectId, {background}); }
+function openEditProject() {
+  const p = state.activeProject; if (!p) return;
+  showModal(`<div class="modal-head"><div><h2 id="modalTitle">Edit project brief</h2><p class="modal-sub">Refine the direction for this project.</p></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><form id="editProjectForm"><label class="field-label">Project name</label><input class="input" id="editProjectName" maxlength="100" value="${esc(p.name)}" required><div class="form-row"><label><span class="field-label">Target duration (seconds)</span><input class="input" id="editProjectTarget" type="number" min="2" max="7200" value="${p.target_duration_s}" required></label></div><label class="field-label">Creative brief</label><textarea class="textarea" id="editProjectBrief" maxlength="4000">${esc(p.brief)}</textarea><div id="formError" class="form-error" hidden></div><div class="modal-actions"><button type="button" class="button secondary" data-action="close-modal">Cancel</button><button class="button primary" type="submit">Save changes</button></div></form>`);
+  $('#editProjectForm').addEventListener('submit', async e => { e.preventDefault(); const button = e.currentTarget.querySelector('button[type=submit]'); button.disabled=true; try { const updated=await api(`/api/projects/${encodeURIComponent(p.id)}/content`,{method:'PATCH',body:{name:$('#editProjectName').value,brief:$('#editProjectBrief').value,target_duration_s:Number($('#editProjectTarget').value)}}); state.activeProject=updated; closeModal(); renderProject(); toast('Project updated'); } catch(err) { const box=$('#formError'); box.hidden=false; box.textContent=err.message; button.disabled=false; } });
+}
+function openProjectPrompt() {
+  const p=state.activeProject; if(!p) return;
+  const offline=p.assets.filter(a=>a.status!=='available');
+  showModal(`<div class="modal-head"><div><h2 id="modalTitle">Prepared for your director run</h2><p class="modal-sub">Keep collecting footage here. This workspace manages catalog, selects and project briefs; rendering still runs from the CLI.</p></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><div class="panel" style="margin-bottom:14px;padding:18px"><div class="brief-label" style="color:var(--accent)">${esc(p.name)}</div><p style="white-space:pre-wrap">${esc(p.brief||'Add a creative brief first so the director knows the story direction.')}</p></div>${offline.length?`<div class="form-error">${offline.length} project ${offline.length===1?'clip is':'clips are'} offline. Reconnect them in the library before running.</div>`:''}<label class="field-label">Example command <span style="color:var(--quiet)">· choose one media absolute path</span></label><pre class="command-box" id="runCommand"></pre><p class="small-note" style="margin-top:10px">The CLI uses paths or library media IDs for its sources and does not yet read this project bin directly. Use “brief file” for multiline notes; a fresh project ID is needed for each new render.</p><div class="modal-actions"><button class="button secondary" data-action="copy-command">Copy example</button><button class="button primary" data-action="close-modal">Done</button></div>`);
+  const available=p.assets.filter(a=>a.status==='available');
+  const video=available.find(a=>a.kind==='video');
+  const command=`python -m directorx.cli.run --video "${video ? video.path : 'media/videos/your-clip.mp4'}" --brief-file path/to/brief.txt --target-duration ${p.target_duration_s} --project-id "${p.id}-edit"`;
+  $('#runCommand').textContent=command;
+  window.__projectCommand=command;
+}
+async function copyCommand() { try { await navigator.clipboard.writeText(window.__projectCommand || ''); toast('Command copied'); } catch { const el=$('#runCommand'); const range=document.createRange(); range.selectNodeContents(el); const sel=getSelection(); sel.removeAllRanges(); sel.addRange(range); toast('Command selected — press Ctrl/Cmd+C to copy'); } }
+async function saveSelection() {
+  const assetIds=selectionIds(); if(!assetIds.length) return;
+  const project=state.activeProject; const count=assetIds.length;
+  showModal(`<div class="modal-head"><div><h2 id="modalTitle">Save a selection</h2><p class="modal-sub">${count} ${count===1?'clip':'clips'} will be saved together. You can use the selection again in any project.</p></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><form id="saveSelectionForm"><label class="field-label">Selection name</label><input class="input" id="selectionName" maxlength="100" required placeholder="${esc(project ? `${project.name} — selects` : 'Morning picks')}" autocomplete="off"><label class="field-label" style="display:block;margin-top:14px">Note <span style="color:var(--quiet)">· optional</span></label><textarea class="textarea" id="selectionNote" maxlength="2000" placeholder="Why these shots?"></textarea><div id="formError" class="form-error" hidden></div><div class="modal-actions"><button type="button" class="button secondary" data-action="close-modal">Cancel</button><button class="button primary" type="submit">Save selection</button></div></form>`);
+  $('#saveSelectionForm').addEventListener('submit',async e=>{e.preventDefault();const button=e.currentTarget.querySelector('button[type=submit]');button.disabled=true;try{const savedTitle=$('#selectionName').value.trim();await api('/api/selections',{method:'POST',body:{title:savedTitle,note:$('#selectionNote').value,asset_ids:assetIds}});closeModal();state.selected.clear();toast(`Saved “${savedTitle}”`);refreshCurrent();}catch(err){const box=$('#formError');box.hidden=false;box.textContent=err.message;button.disabled=false;}});
+}
+function openSelection(id) {
+  const selection=state.selections.find(x=>x.id===id); if(!selection) return;
+  state.view='project'; header(selection.title,'WORKSPACE / SELECTION',`${selection.asset_ids.length} ${selection.asset_ids.length===1?'clip':'clips'} saved together`,`<button class="button secondary small" data-action="go-selections">${icon('back')} Selections</button><button class="button primary small" data-action="selection-new-project">${icon('layers')} Use in new project</button>`);
+  content.innerHTML='<div class="loading">Loading selection clips…</div>';
+  Promise.all(selection.asset_ids.map(id => api(`/api/assets/${encodeURIComponent(id)}`))).then(assets=>{ if(state.view!=='project')return; const shell=document.createElement('div'); if(selection.note){const note=document.createElement('div');note.className='panel';note.innerHTML=`<p>${esc(selection.note)}</p>`;shell.append(note);} state.selectionAssets=assets; shell.append(grid(assets)); content.replaceChildren(shell); });
+}
+function openImport() {
+  showModal(`<div class="modal-head"><div><h2 id="modalTitle">Reference a source location</h2><p class="modal-sub">Register an existing folder or field drive in place. Nothing is moved. The catalog and media facts are queued first; AI context can be indexed afterward.</p></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><form id="importForm"><label class="field-label" for="importPath">Folder or media path on this computer</label><input class="input" id="importPath" name="path" required placeholder="/Volumes/ShootDrive/2026-harbor" autocomplete="off"><div class="small-note" style="margin-top:11px">The browser cannot read a folder path on its own. DirectorX runs locally, so the server reads the path you explicitly enter. Only this location is registered.</div><div id="formError" class="form-error" hidden></div><div class="modal-actions"><button type="button" class="button secondary" data-action="close-modal">Cancel</button><button class="button primary" type="submit">Register location</button></div></form>`);
+  $('#importForm').addEventListener('submit',async e=>{e.preventDefault();const button=e.currentTarget.querySelector('button[type=submit]');button.disabled=true;button.textContent='Registering…';try{const data=await api('/api/reference',{method:'POST',body:{path:$('#importPath').value}});closeModal();toast(`${data.added} ${data.added===1?'item':'items'} registered`);state.view='library';state.kind=undefined;state.folder=undefined;state.query='';await loadLibrary();}catch(err){const box=$('#formError');box.hidden=false;box.textContent=err.message;button.disabled=false;button.textContent='Register location';}});
+}
+function openActivity() {
+  const o=state.overview;
+  showModal(`<div class="modal-head"><div><h2 id="modalTitle">AI understanding</h2><p class="modal-sub">Media is browsable the moment it enters the catalog. Indexing reads local metadata, existing transcripts, scene notes and sidecars in the background — no API key is needed for this local pass.</p></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><div class="stat-grid" style="grid-template-columns:repeat(3,1fr)"><div class="stat"><div class="stat-value">${o.analyzed||0}</div><div class="stat-label">Facts indexed</div></div><div class="stat"><div class="stat-value">${o.queued||0}</div><div class="stat-label">Waiting or running</div></div><div class="stat"><div class="stat-value">${o.failed||0}</div><div class="stat-label">Need attention</div></div></div><div class="activity-row"><span class="small-note">${o.human_corrected||0} clips have human corrections. Your labels and notes are preserved separately from generated context.</span><div style="display:flex;gap:6px"><button class="button secondary small" data-action="toggle-analysis">${state.paused?'Resume':'Pause'} queue</button><button class="button primary small" data-action="index-missing">${icon('spark')} Index missing</button>${o.failed?`<button class="button secondary small" data-action="retry-failed">Retry failed</button>`:''}</div></div><div class="modal-actions"><button class="button secondary" data-action="close-modal">Close</button></div>`);
+}
+function closeDrawer() {
+  if (state.drawerTimer) clearTimeout(state.drawerTimer); state.drawerTimer=null; state.drawerAsset=null;
+  $('#drawerBackdrop')?.remove(); document.removeEventListener('keydown', escapeHandler);
+}
+function escapeHandler(e) { if(e.key==='Escape'){ if($('#modalBackdrop'))closeModal(); else closeDrawer(); } }
+async function openAsset(assetId) {
+  closeDrawer(); state.drawerAsset=null;
+  const backdrop=document.createElement('div'); backdrop.className='drawer-backdrop'; backdrop.id='drawerBackdrop';
+  const drawer=document.createElement('aside'); drawer.className='drawer'; drawer.id='assetDrawer'; drawer.setAttribute('role','dialog'); drawer.setAttribute('aria-modal','true'); drawer.setAttribute('aria-label','Media details');
+  const inner=document.createElement('div'); inner.className='drawer-inner'; drawer.append(inner); backdrop.append(drawer); document.body.append(backdrop);
+  backdrop.addEventListener('click',e=>{if(e.target===backdrop)closeDrawer();}); document.addEventListener('keydown',escapeHandler);
+  drawer.addEventListener('scroll',e=>{if(drawer.scrollTop+drawer.clientHeight>drawer.scrollHeight-270)loadMediaDetail(assetId);});
+  const summary=state.items.find(a=>a.id===assetId)||state.searchItems?.find(a=>a.id===assetId)||state.activeProject?.assets.find(a=>a.id===assetId)||state.selectionAssets?.find(a=>a.id===assetId);
+  state.drawerAsset=summary ? {...summary} : null;
+  inner.innerHTML= summary ? drawerShell(summary,{}) : '<div class="loading">Opening media…</div>';
+  if(summary) wireDrawer(summary);
+  drawer.focus?.(); $('#drawerClose')?.focus();
+  try { const detail=await api(`/api/assets/${encodeURIComponent(assetId)}/detail`); if(!drawer.isConnected)return; state.drawerAsset=detail; paintDrawer(detail,{videoReady:false}); } catch(e) { inner.innerHTML=`<div class="form-error">${esc(e.message)}</div>`; }
+}
+async function loadMediaDetail(assetId) {
+  const drawer=$('#assetDrawer'); if(!drawer||state.loadingMedia===assetId)return; state.loadingMedia=assetId;
+  try { const detail=await api(`/api/assets/${encodeURIComponent(assetId)}`); if(!drawer.isConnected || state.drawerAsset?.id!==assetId)return; const hadVideo=$('#drawerPlayer video, #drawerPlayer audio'); if(hadVideo)return; state.drawerAsset={...state.drawerAsset,...detail}; paintDrawer(state.drawerAsset,{mediaReady:state.drawerAsset.status==='available'}); }
+  catch { /* Media load errors are shown by the player fallback. */ } finally { state.loadingMedia=null; }
+}
+function drawerShell(a, extras) {
+  const label=a.ai_state==='analyzed'?'Facts indexed':aiLabel(a.ai_state);
+  const online=a.status==='available';
+  const player=a.status!=='available'?`<div class="player-unavailable">${icon('warn')}<strong>Media is offline</strong><br>${esc(a.relative_path||a.path)}<br>Reconnect the source drive, or register a replacement from the library.</div>`:a.kind==='image'?`<img src="/api/assets/${encodeURIComponent(a.id)}/media?ts=${Date.now()}" alt="${esc(a.title)}">`:a.kind==='audio'?`<audio controls preload="metadata" src="/api/assets/${encodeURIComponent(a.id)}/media"></audio>`:`<video controls preload="none" src="/api/assets/${encodeURIComponent(a.id)}/media" poster="/api/assets/${encodeURIComponent(a.id)}/thumbnail" title="${esc(a.title)}"></video>`;
+  return `<div class="drawer-head"><span class="drawer-eyebrow">MEDIA DETAIL <span style="color:var(--quiet)">/ ${esc(badgeFor(a).toUpperCase())}</span></span><div class="drawer-head-right"><button class="button secondary small" data-action="analyze-single">${icon('spark')} ${a.ai_state==='analyzed'?'Reindex facts':'Index facts'}</button><a class="icon-button" href="/api/assets/${encodeURIComponent(a.id)}/media?download=1" title="Download original" aria-label="Download original">${icon('arrow')}</a><button class="icon-button" id="drawerClose" data-action="close-drawer" aria-label="Close details">${icon('close')}</button></div></div><h2 class="drawer-title" id="drawerTitle">${esc(a.title)}</h2><div class="drawer-sub">${esc(a.relative_path||a.path)}</div><div class="player-box" id="drawerPlayer">${player}</div><div class="fact-row"><div class="fact"><div class="fact-label">${a.kind==='video'?'Resolution':a.kind==='audio'?'Channels':'Dimensions'}</div><div class="fact-value">${a.kind==='video'&&a.width?`${a.width} × ${a.height}`:a.kind==='audio'&&a.audio_channels?`${a.audio_channels} channel${a.audio_channels===1?'':'s'}`:a.width?`${a.width} × ${a.height}`:'—'}</div></div><div class="fact"><div class="fact-label">Duration</div><div class="fact-value">${fmtTime(a.duration_s)}</div></div><div class="fact"><div class="fact-label">Codec</div><div class="fact-value">${esc((a.codec||'—').toUpperCase())}</div></div><div class="fact"><div class="fact-label">Size</div><div class="fact-value">${fmtSize(a.size_bytes)}</div></div></div><div class="drawer-section"><div class="drawer-section-head"><h3>Media details</h3><span class="media-status ${statusClass(a.ai_state)}">${esc(label)}</span></div><label class="field-label" for="detailTitle">Display title</label><input class="input" id="detailTitle" maxlength="200" value="${esc(a.title)}"><div class="drawer-section-head" style="margin-top:17px;margin-bottom:7px"><h3>Tags</h3><small>Press Enter to add</small></div><div class="tag-editor" id="tagEditor"></div><label class="field-label" style="margin-top:15px" for="detailNotes">Editor notes</label><textarea class="textarea" id="detailNotes" maxlength="8000" placeholder="Add context that helps you find this clip later…">${esc((a.notes||[]).filter(x=>!x.startsWith('Human observation:')&&!x.startsWith('Human scene:')&&!x.startsWith('Human label:')).join('\n'))}</textarea><div class="quick-actions"><button class="button primary small" data-action="save-details">${icon('check')} Save details</button>${online?`<button class="button secondary small" data-action="add-current-project">${icon('layers')} Add to project</button>`:''}<button class="button secondary small" data-action="select-drawer">${state.selected.has(a.id)?'Remove from selection':'Select clip'}</button></div></div><div class="drawer-section"><div class="drawer-section-head"><h3>Human observations</h3><small>${a.human_observations?.length||0} recorded</small></div><p class="section-hint">Correct what the camera or AI missed. These notes are kept separate from imported metadata and never overwritten by indexing.</p><div id="observationList">${(a.human_observations||[]).map(obsRow).join('')||'<div class="obs-empty">No corrections yet. Add a label, scene note or description below.</div>'}</div><form class="observ-input" id="observationForm"><select id="observationKind" aria-label="Type of observation"><option value="label">Label / tag</option><option value="scene">What happens</option><option value="description">Clip note</option></select><input class="input" id="observationValue" maxlength="2000" placeholder="e.g. Fire engine at the west pier — not an ambulance" required><button class="button secondary" type="submit">${icon('plus')} Add</button></form></div><div class="drawer-section"><div class="drawer-section-head"><h3>Indexed context</h3><small>${esc(a.ai_state==='analyzed'?'Local facts':'Not ready')}</small></div>${(a.ai_observations||[]).length?`<ul class="ai-summary">${a.ai_observations.slice(0,8).map(text=>`<li>${esc(text)}</li>`).join('')}</ul>`:`<div class="obs-empty">${a.ai_state==='queued'?'Waiting in the indexing queue. You can keep sorting and searching while it runs.':a.ai_state==='running'?'Reading media metadata, subtitles and context…':a.ai_state==='failed'?`Indexing needs attention: ${esc(a.ai_error||'check source availability')}`:'Index this clip to add local technical, subtitle and scene context to search.'}</div>`}</div>${(a.scenes||[]).length?`<div class="drawer-section"><div class="drawer-section-head"><h3>Scene references</h3><small>${a.scenes.length} recorded</small></div><ul class="ai-summary">${a.scenes.slice(0,10).map(s=>`<li>${esc(s.caption||s.label||s.description||s.scene_id||JSON.stringify(s).slice(0,100))}</li>`).join('')}</ul></div>`:''}${(a.transcript||a.transcript_terms?.length)?`<div class="drawer-section"><div class="drawer-section-head"><h3>Transcript context</h3></div><p class="section-hint">${esc(a.transcript||a.transcript_terms.slice(0,20).join(' · '))}</p></div>`:''}<div class="drawer-section"><div class="drawer-section-head"><h3>In your work</h3></div><div class="ai-context">${(a.collections||[]).map(c=>`<span class="context-pill">${icon('spark')} ${esc(c.title)}</span>`).join('')}${(a.projects||[]).map(p=>`<a class="side-link" href="#project/${encodeURIComponent(p.id)}" data-action="open-project" data-project-id="${esc(p.id)}">${esc(p.name)}</a>`).join('')}${!(a.collections||[]).length&&!(a.projects||[]).length?'<span class="obs-empty">Not added to a project or selection yet.</span>':''}</div></div>`;
+}
+function obsRow(obs){return `<div class="observation-row"><input type="checkbox" class="obs-check" value="${obs.id}" aria-label="Select observation for removal" style="margin-top:3px"><div class="obs-body"><span class="obs-kind">${esc(obs.kind==='description'?'clip note':obs.kind==='scene'?'what happens':'label')}</span><div class="obs-text">${esc(obs.value)}</div></div><button type="button" class="obs-remove" data-action="delete-observation" data-observation-id="${obs.id}" title="Remove ${esc(obs.kind)}" aria-label="Remove ${esc(obs.kind)}">${icon('close')}</button></div>`;}
+function paintDrawer(a,{mediaReady=true}={}) {
+  const drawer=$('#assetDrawer'); if(!drawer)return; const inner=drawer.firstElementChild; const previousScroll=drawer.scrollTop;
+  inner.innerHTML=drawerShell(a,{}); wireDrawer(a); renderTagEditor(a.tags||[]); drawer.scrollTop=previousScroll;
+  if(a.status==='available' && mediaReady){ const player=$('#drawerPlayer'); if(player){ const video=player.querySelector('video'); if(video){ const fallback=()=>{player.innerHTML=`<div class="player-unavailable">${icon('film')}Preview unavailable in this browser.<br><a class="side-link" href="/api/assets/${encodeURIComponent(a.id)}/media?download=1" download>Download original media</a></div>`;}; video.addEventListener('error',fallback,{once:true}); video.load(); } } }
+}
+function wireDrawer(a) {
+  const form=$('#observationForm'); form?.addEventListener('submit',async e=>{e.preventDefault();const value=$('#observationValue').value.trim(),kind=$('#observationKind').value;if(!value)return;const button=form.querySelector('button[type=submit]');button.disabled=true;try{const data=await api(`/api/assets/${encodeURIComponent(a.id)}/observations`,{method:'POST',body:{kind,value}});state.drawerAsset=data.asset;syncEditedAsset(data.asset);paintDrawer(data.asset);toast('Observation saved and searchable');refreshCurrent();}catch(err){toast(err.message,true);button.disabled=false;}});
+  $('#tagEditor')?.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===','){e.preventDefault();addTag(e.currentTarget.querySelector('input')?.value||'');}});
+  $('#tagEditor input')?.addEventListener('change',e=>{if(e.currentTarget.value.trim())addTag(e.currentTarget.value);});
+  $('#detailTitle')?.addEventListener('input',e=>{if(state.drawerAsset)state.drawerAsset.title=e.currentTarget.value;});
+  $('#detailNotes')?.addEventListener('input',e=>{if(state.drawerAsset)state.drawerAsset.notes=e.currentTarget.value.split('\n').map(x=>x.trim()).filter(Boolean);});
+}
+function renderTagEditor(tags) { const host=$('#tagEditor'); if(!host)return; host.querySelectorAll('.edit-tag').forEach(el=>el.remove()); host.querySelector('input')?.remove(); tags.forEach(tag=>{const b=document.createElement('span');b.className='edit-tag';b.append(document.createTextNode(tag));const btn=document.createElement('button');btn.type='button';btn.setAttribute('aria-label',`Remove tag ${tag}`);btn.textContent='×';btn.addEventListener('click',()=>{state.drawerAsset.tags=(state.drawerAsset.tags||[]).filter(t=>t!==tag);renderTagEditor(state.drawerAsset.tags);});b.append(btn);host.append(b);});const input=document.createElement('input');input.type='text';input.placeholder='Add a tag…';input.setAttribute('aria-label','Add tag');input.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===','){e.preventDefault();addTag(input.value);}});input.addEventListener('blur',()=>{if(input.value.trim())addTag(input.value);});host.append(input); }
+function addTag(value) { const tag=value.trim().replace(/^#+/,'');if(!tag||!state.drawerAsset)return;state.drawerAsset.tags=[...new Set([...(state.drawerAsset.tags||[]),tag])];renderTagEditor(state.drawerAsset.tags); }
+function syncEditedAsset(asset){ for(const list of [state.items,state.searchItems,state.activeProject?.assets,state.selectionAssets]) { const item=list?.find(x=>x.id===asset.id); if(item)Object.assign(item,asset); } }
+async function saveDetails() { const a=state.drawerAsset; if(!a)return; const button=$('[data-action="save-details"]');if(button)button.disabled=true; try {const data=await api(`/api/assets/${encodeURIComponent(a.id)}/patch`,{method:'POST',body:{title:$('#detailTitle').value.trim(),tags:a.tags||[],notes:(a.notes||[]).filter(x=>typeof x==='string')}});state.drawerAsset=data.asset;syncEditedAsset(data.asset);paintDrawer(data.asset);toast('Details saved to the catalog');refreshCurrent();}catch(err){toast(err.message,true);if(button)button.disabled=false;} }
+async function removeObservation(assetId,observationId){try{const data=await api(`/api/assets/${encodeURIComponent(assetId)}/observations/${observationId}`,{method:'DELETE'});state.drawerAsset=data;syncEditedAsset(data);paintDrawer(data);toast('Observation removed');refreshCurrent();}catch(err){toast(err.message,true);}}
+function openProjectPicker(mode='selection') {
+  if(mode==='selection'&&!state.selected.size){toast('Select at least one clip first');return;}
+  const project=state.items.length?state.activeProject:null;
+  api('/api/projects').then(data=>{state.projects=data.projects;if(!data.projects.length){if(mode==='selection'){showModal(`<div class="modal-head"><div><h2 id="modalTitle">Add to a new project</h2><p class="modal-sub">Create a project for these ${state.selected.size} selected clips.</p></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><form id="selectionProjectForm"><label class="field-label">Project name</label><input class="input" id="selectionProjectName" maxlength="100" required placeholder="Harbor after the storm"></form><div class="modal-actions"><button class="button secondary" data-action="close-modal">Cancel</button><button class="button primary" data-action="create-project-with-selection">Create ${icon('arrow')}</button></div>`);$('[data-action="create-project-with-selection"]').addEventListener('click',async()=>{const name=$('#selectionProjectName').value.trim();if(!name)return;$('[data-action="create-project-with-selection"]').disabled=true;try{const p=await api('/api/projects',{method:'POST',body:{name}});await api(`/api/projects/${encodeURIComponent(p.id)}/assets`,{method:'POST',body:{asset_ids:[...state.selected]}});closeModal();state.selected.clear();toast(`Added to “${p.name}”`);await openProject(p.id);renderSidebar();}catch(e){toast(e.message,true);}});}else{toast('Create a project first to add clips',true);}return;} if(mode==='single'){const asset=state.drawerAsset;if(!asset)return;showModal(`<div class="modal-head"><div><h2 id="modalTitle">Add “${esc(asset.title)}” to a project</h2><p class="modal-sub">Choose where this clip should live.</p></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><div class="project-grid">${data.projects.map(p=>`<button class="project-card" data-action="assign-to-project" data-project-id="${esc(p.id)}"><h3>${esc(p.name)}</h3><div class="project-card-footer"><span>${p.count} clips</span></div></button>`).join('')}</div><div class="modal-actions"><button class="button secondary" data-action="close-modal">Cancel</button></div>`);return;}
+  const selected=[...state.selected];
+  showModal(`<div class="modal-head"><div><h2 id="modalTitle">Add ${selected.length} ${selected.length===1?'clip':'clips'} to a project</h2><p class="modal-sub">Choose a project. The clips stay in the library and are also available there.</p></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><div class="project-grid">${data.projects.map(p=>`<button class="project-card" data-action="assign-to-project" data-project-id="${esc(p.id)}"><h3>${esc(p.name)}</h3><div class="project-card-footer"><span>${p.count} clips</span><span>Add →</span></div></button>`).join('')}</div><div class="modal-actions"><button class="button secondary" data-action="close-modal">Cancel</button></div>`); });
+}
+async function assignSelection(projectId) {try{const project=await api(`/api/projects/${encodeURIComponent(projectId)}/assets`,{method:'POST',body:{asset_ids:[...state.selected]}});closeModal();state.selected.clear();toast(`Added to “${project.name}”`);await openProject(projectId);renderSidebar();}catch(e){toast(e.message,true);}}
+async function actionRequest(target) {
+  const action=target.dataset.action;
+  try {
+    if(action==='set-kind'){state.kind=state.kind===target.dataset.kind?undefined:target.dataset.kind;state.page=1;await loadLibrary();}
+    else if(action==='set-tag'){state.tag=state.tag===target.dataset.tag?undefined:target.dataset.tag;state.page=1;if(state.view!=='library'){state.view='library';syncQueryString();}await loadLibrary();}
+    else if(action==='set-folder'){state.folder=state.folder===target.dataset.folder?undefined:target.dataset.folder;state.page=1;await loadLibrary();}
+    else if(action==='clear-filter'){delete state[target.dataset.filterKey];state.page=1;if(state.view==='library')await loadLibrary();else {state.kind=undefined;state.tag=undefined;state.folder=undefined;state.status=undefined;state.aiState=undefined;await loadLibrary();}}
+    else if(action==='clear-filters'){state.kind=undefined;state.tag=undefined;state.folder=undefined;state.status=undefined;state.aiState=undefined;state.query='';state.page=1;if(state.view==='library')await loadLibrary();else {state.view='library';setView('library');}}
+    else if(action==='page'){state.page=Math.max(1,Math.min(state.pages,Number(target.dataset.page)));await loadLibrary();window.scrollTo({top:0,behavior:'smooth'});}
+    else if(action==='refresh'){const data=await api('/api/refresh',{method:'POST',body:{}});state.overview=data;toast(`Library refreshed · ${data.offline} offline`);refreshCurrent();renderActivity();}
+    else if(action==='open'){const card=target.closest('.media-card');if(card)await openAsset(card.dataset.assetId);}
+    else if(action==='select'){const card=target.closest('.media-card');if(!card)return;const id=card.dataset.assetId;if(state.selected.has(id))state.selected.delete(id);else state.selected.add(id);if(state.view==='search'){const data=state.searchResults;if(data)renderSearchResults(data);}else refreshCurrent(true);}
+    else if(action==='toggle-select-all'){if(state.selected.size){state.selected.clear();}else{state.items.forEach(a=>state.selected.add(a.id));}refreshCurrent(true);}
+    else if(action==='clear-selection'){state.selected.clear();refreshCurrent(true);}
+    else if(action==='save-selection')await saveSelection();
+    else if(action==='selection-to-project')openProjectPicker('selection');
+    else if(action==='project-prompt')openProjectPrompt(); else if(action==='edit-project')openEditProject();
+    else if(action==='selection-new-project'){state.selected=new Set((state.selectionAssets||[]).map(a=>a.id));openProjectPicker('selection');}
+    else if(action==='assign-to-project')await assignSelection(target.dataset.projectId); else if(action==='add-current-project')openProjectPicker('single');
+    else if(action==='unassign'){const card=target.closest('.media-card');const p=state.activeProject;if(card&&p){const data=await api(`/api/projects/${encodeURIComponent(p.id)}/assets`,{method:'DELETE',body:{asset_ids:[card.dataset.assetId]}});state.activeProject=data;toast('Clip removed from project');renderProject();}}
+    else if(action==='new-project')openNewProject(); else if(action==='go-library'){state.view='library';state.kind=undefined;state.tag=undefined;state.folder=undefined;state.status=undefined;state.aiState=undefined;state.query='';state.page=1;syncQueryString();$$('#mainNav .nav-item').forEach(b=>b.classList.toggle('active',b.dataset.view==='library'));await loadLibrary();} else if(action==='go-projects'){setView('projects');} else if(action==='go-selections'){setView('selections');}
+    else if(action==='open-project'){closeDrawer();await openProject(target.dataset.projectId);}
+    else if(action==='open-selection')openSelection(target.dataset.selectionId);
+    else if(action==='import-path')openImport(); else if(action==='close-modal')closeModal(); else if(action==='close-drawer')closeDrawer(); else if(action==='toggle-mobile-nav'){const open=$('.sidebar').classList.toggle('mobile-open');$('#mobileMenuButton').setAttribute('aria-expanded',String(open));}
+    else if(action==='smart'){setView('search');$('#smartQuery')?.focus();} else if(action==='smart-search'){await runSearch($('#smartQuery')?.value||'');} else if(action==='suggest'){const q=target.dataset.query;$('#smartQuery').value=q;await runSearch(q);}
+    else if(action==='clear-project-filter'){state.projectQuery='';renderProject();} else if(action==='select-drawer'){const a=state.drawerAsset;if(state.selected.has(a.id))state.selected.delete(a.id);else state.selected.add(a.id);await openAsset(a.id);refreshCurrent(true);}
+    else if(action==='save-details')await saveDetails(); else if(action==='delete-observation')await removeObservation(state.drawerAsset.id,Number(target.dataset.observationId));
+    else if(action==='analyze-single'){await api('/api/analyze',{method:'POST',body:{asset_ids:[state.drawerAsset.id]}});toast('Indexing queued');poll(true);const detail=await api(`/api/assets/${encodeURIComponent(state.drawerAsset.id)}/detail`);if(state.drawerAsset?.id===detail.id){state.drawerAsset=detail;paintDrawer(detail,{mediaReady:false});}}
+    else if(action==='analyze-selected'||action==='analyze-visible'){const ids=action==='analyze-selected'?[...state.selected]:state.view==='search'?(state.searchItems||[]).map(a=>a.id):state.items.map(a=>a.id);const data=await api('/api/analyze',{method:'POST',body:{asset_ids:ids}});state.overview=data.overview||data;toast(`${data.queued} local metadata jobs queued`);refreshCurrent(true);renderActivity();}
+    else if(action==='index-missing'){const data=await api('/api/analyze',{method:'POST',body:{}});state.overview=data.overview||data;toast(`${data.queued} local metadata jobs queued`);refreshCurrent(true);renderActivity();closeModal();}
+    else if(action==='retry-failed'){const data=await api('/api/analyze',{method:'POST',body:{retry_failed:true}});state.overview=data.overview||data;toast(`${data.queued} failed jobs re-queued`);refreshCurrent(true);renderActivity();closeModal();}
+    else if(action==='toggle-analysis'){const data=await api('/api/analysis/pause',{method:'POST',body:{paused:!state.paused}});state.paused=data.paused;state.overview=data;renderActivity();closeModal();}
+    else if(action==='copy-command')await copyCommand();
+  } catch(err){toast(err.message,true);}
+}
+document.addEventListener('click',async e=>{
+  const target=e.target.closest('[data-action]'); if(target&&!target.dataset.direct){e.preventDefault(); if(target.disabled)return; await actionRequest(target);}
+});
+document.addEventListener('change',async e=>{
+  if(e.target.id==='sortSelect'){state.sort=e.target.value;state.page=1;await loadLibrary();}
+});
+document.addEventListener('input',e=>{
+  if(e.target.id==='libraryFilter'){
+    state.query=e.target.value;state.page=1;clearTimeout(window.__filterTimer);window.__filterTimer=setTimeout(async()=>{const position=e.target.selectionStart;await loadLibrary({background:true});const input=$('#libraryFilter');if(input){input.focus();input.setSelectionRange(position,position);}},230);
+  }else if(e.target.id==='projectFilter'){state.projectQuery=e.target.value;renderProject();const input=$('#projectFilter');if(input){input.focus();input.setSelectionRange(input.value.length,input.value.length);}}
+});
+$('#mainNav').addEventListener('click', e=>{const b=e.target.closest('[data-view]');if(b){e.preventDefault();$('.sidebar')?.classList.remove('mobile-open');$('#mobileMenuButton')?.setAttribute('aria-expanded','false');setView(b.dataset.view);}});
+$('#aiCard').addEventListener('click',openActivity);
+window.addEventListener('hashchange',async()=>{await routeFromHash();});
+async function routeFromHash(){
+  const hash=decodeURIComponent(location.hash.slice(1));
+  if(hash==='search'){setView('search');return;} if(hash==='projects'){setView('projects');return;} if(hash==='selections'){setView('selections');return;}
+  if(hash.startsWith('project/')){await openProject(hash.slice('project/'.length));return;}
+  if(hash.startsWith('search/')){const q=hash.slice('search/'.length);state.view='search';renderSearchShell();await runSearch(q);return;}
+  setView('library');
+}
+let polling=false;
+async function poll(force=false){
+  if(polling)return; if(!force && Date.now()-state.lastSync<1000)return; polling=true;
+  try{const data=await api('/api/overview');const changed=JSON.stringify(data.overview)!==JSON.stringify(state.overview);state.overview=data.overview;state.paused=data.paused;renderActivity();if(changed&&!state.loading&&!$('#modalBackdrop')){if(state.view==='library'&&Date.now()-(state.lastInput||0)>1500)refreshCurrent(true);if(state.drawerAsset&&!$('#detailTitle')?.matches(':focus')){api(`/api/assets/${encodeURIComponent(state.drawerAsset.id)}/detail`).then(a=>{if($('#assetDrawer')&&state.drawerAsset?.id===a.id&&!$('#observationValue')?.matches(':focus')){state.drawerAsset=a;paintDrawer(a,{mediaReady:false});}}).catch(()=>{});}}}
+  catch{/* The next poll will report recovery. */}finally{polling=false;}
+}
+window.addEventListener('online',()=>toast('Connection to the workbench restored'));
+document.addEventListener('input',()=>{state.lastInput=Date.now();});
+document.addEventListener('error',()=>{},true);
+async function init(){
+  try{const health=await api('/api/health');state.health=health;$('#libraryPill').title=`Library: ${health.library}`;$('#libraryName').textContent=health.library.split('/').filter(Boolean).pop()||'Local library';}
+  catch(e){content.innerHTML='';content.append(empty('Workbench server unavailable',e.message,'<button class="button primary" onclick="location.reload()">Try again</button>','warn'));return;}
+  await routeFromHash(); setInterval(poll,2200);
+  window.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();setView('search');$('#smartQuery')?.focus();} });
+}
+init();

@@ -115,7 +115,11 @@ set +a
 - [审核与修订](docs/guide.zh-CN.md#审核与修订) — 确定性检查、给 VLM 的上下文，以及同轮处理多类问题。
 - [输出文件](docs/guide.zh-CN.md#输出文件) — `artifacts/<project>/` 下保留了什么。
 - [交付检查](docs/guide.zh-CN.md#交付检查) — 用 `--project` 核对成片，生成可读的交付报告。
-- [素材库](docs/guide.zh-CN.md#面向专业剪辑师的素材库) — 托管入库、原地引用、文件夹规则、附属文件、CSV、备注、标注和选片。
+- [素材库](docs/guide.zh-CN.md#面向专业剪辑师的素材库) — 托管入库、原地引用、文件夹规则、附属文件、CSV、备注、标注和选片。- [素材工作台](docs/guide.zh-CN.md#素材工作台) — 在本地浏览器中浏览、建立索引、补充观察并收集素材到项目。
+
+```bash
+.venv/bin/python -m directorx.cli.workbench --config config.toml
+```
 
 ## 配置说明
 
@@ -138,6 +142,7 @@ directorx/agents/         Director 与专业 Agent
 directorx/coordination/   合同、权限与上下文存储
 directorx/indexing/       镜头检测、描述、标签与搜索
 directorx/media/          目录、元数据、标注与选片
+directorx/workbench/      本地浏览器工作台与 HTTP API
 directorx/rendering/      字幕、审核上下文、FFmpeg 执行
 directorx/services/       LLM、VLM、TTS、音乐与交付适配器
 directorx/cli/            命令行入口

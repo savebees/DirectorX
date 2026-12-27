@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .ai_ops import MediaAIOperations
 from .annotations_ops import MediaAnnotationOperations
 from .directory_ops import SUBDIRECTORIES, MediaDirectoryOperations
 from .ingest_ops import MediaIngestOperations
@@ -29,6 +30,7 @@ class MediaLibrary(
     MediaDirectoryOperations,
     MediaIngestOperations,
     MediaAnnotationOperations,
+    MediaAIOperations,
 ):
     """A self-contained media library that supports several ingestion styles.
 

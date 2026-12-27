@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DirectorX — Media workspace</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <svg class="svg-defs" aria-hidden="true"><defs>
+    <symbol id="film" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></symbol>
+    <symbol id="tag" viewBox="0 0 24 24"><path d="m3 4 8 0 10 10-7 7L4 11V3Z"/><circle cx="8" cy="8" r="1"/></symbol>
+    <symbol id="spark" viewBox="0 0 24 24"><path d="m12 2 2.7 7.3L22 12l-7.3 2.7L12 22l-2.7-7.3L2 12l7.3-4.7L12 2Z"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="edit" viewBox="0 0 24 24"><path d="m4 20 4.5-1 11-11a2.1 2.1 0 0 0-3-3l-11 11L4 20Z"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-5-5 5 5-5 5"/></symbol>
+    <symbol id="back" viewBox="0 0 24 24"><path d="M19 12H5m5 5-5-5 5-5"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="sliders" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+    <symbol id="warn" viewBox="0 0 24 24"><path d="m12 3 10 17H2L12 3Z"/><path d="M12 9v5m0 3v.1"/></symbol>
+  </defs></svg>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="DirectorX home">
+      <img src="/logo.png" alt="" width="32" height="32">
+      <span>Director<span>X</span></span>
+    </a>
+    <span class="brand-divider"></span>
+    <span class="workspace-name">Media workspace</span>
+    <button class="icon-button mobile-menu-button" id="mobileMenuButton" aria-label="Open workspace navigation" aria-expanded="false" data-action="toggle-mobile-nav"><svg><use href="#layers"/></svg></button>
+    <div class="topbar-spacer"></div>
+    <button class="library-pill" id="libraryPill" title="Active media library"><span class="dot"></span><span id="libraryName">Local library</span><span class="chevron">⌄</span></button>
+    <button class="button secondary" id="importPathButton" data-action="import-path"><svg><use href="#folder"/></svg><span>Reference folder</span></button>
+    <button class="button primary" id="newProjectButton" data-action="new-project"><svg><use href="#plus"/></svg><span>New project</span></button>
+  </header>
+  <div class="layout">
+    <aside class="sidebar" aria-label="Library navigation">
+      <div class="side-label">LIBRARY</div>
+      <nav id="mainNav">
+        <button class="nav-item active" data-view="library"><svg><use href="#film"/></svg><span>All media</span><span class="nav-count" data-count="all">—</span></button>
+        <button class="nav-item" data-view="search"><svg><use href="#search"/></svg><span>Smart search</span><span class="ai-dot"></span></button>
+        <button class="nav-item" data-view="projects"><svg><use href="#layers"/></svg><span>Projects</span><span class="nav-count" id="projectCount"></span></button>
+        <button class="nav-item" data-view="selections"><svg><use href="#spark"/></svg><span>Selections</span><span class="nav-count" id="selectionCount"></span></button>
+      </nav>
+      <div class="side-label side-folders-title">FOLDERS</div>
+      <div id="folders" class="folders"></div>
+      <div class="side-label side-tags-title">TAGS</div>
+      <div id="tagList" class="tag-list"></div>
+      <div class="sidebar-footer">
+        <button class="ai-card" id="aiCard">
+          <div class="ai-card-top"><span class="ai-icon"><svg><use href="#spark"/></svg></span><span>AI understanding</span><span class="badge" id="aiBadge">—</span></div>
+          <div class="progress-track"><div class="progress-fill" id="aiProgress"></div></div>
+          <div class="ai-caption" id="aiCaption">Local context is kept private</div>
+          <span class="ai-link">View activity <svg><use href="#arrow"/></svg></span>
+        </button>
+      </div>
+    </aside>
+    <main id="main">
+      <div class="main-header">
+        <div>
+          <div class="crumb" id="crumb">LIBRARY</div>
+          <h1 id="title">All media</h1>
+        </div>
+      </div>
+      <div id="content"></div>
+    </main>
+  </div>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>
