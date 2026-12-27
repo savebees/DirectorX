@@ -1,121 +1,166 @@
 <h1 align="center"><img src="assets/directorx-logo.png" alt="DirectorX logo" width="64" height="64" valign="middle"> DirectorX</h1>
 
-<p align="center"><strong>From raw footage to a story you can edit.</strong></p>
+<p align="center"><em>A director-led multi-agent system for video editing.</em></p>
 
-<p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">English | <a href="README.zh-CN.md"><ins>简体中文</ins></a></p>
 
-Give DirectorX your footage and a creative brief.
+<p align="center">
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
+  <a href="https://langchain-ai.github.io/langgraph/"><img src="https://img.shields.io/badge/LangGraph-workflow-1C3C3C?style=flat-square&logo=python&logoColor=white" alt="LangGraph workflow"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2ea44f?style=flat-square" alt="Apache 2.0 license"></a>
+</p>
 
-It builds the story, writes and voices the narration, finds the matching shots, chooses music, and renders a cut for review.
+DirectorX turns local footage and a creative brief into a narrated, editable video. Its agents understand the footage, shape the story, ground each beat in source video, choose music, render, and review the cut.
 
-**Turn an hours-long shoot into a short story — without cutting it by hand first.**
+## ⭐ Highlights
 
-> `media/videos/` + *“Explain how the harbor changed after the storm.”* → a 60-second narrated draft with source-linked shots, music, subtitles, and a review report.
+- **Brief → storyboard → finished video** — a reproducible workflow instead of a single prompt.
+- **Evidence-backed footage search** — shots, scenes, captions, transcripts, and fingerprints.
+- **Multi-modal organization** — folder schemas, sidecars, CSV, notes, subtitles, tags, and selects.
+- **Editable sound and visuals** — ranked soundtrack choices, useful review context, and targeted revisions.
+- **Reviewable handoff** — readable artifacts, delivery checks, and a project summary report.
 
-## How it works
+## Core capabilities
 
-```mermaid
-flowchart TB
-  F[🎞️ Footage + brief] --> U[🔎 Understand scenes]
-  U --> S[📝 Write storyboard]
-  S --> N[🎙️ Narration + subtitles]
-  S --> G[🎯 Match pictures]
-  N --> M[🎵 Choose music]
-  G --> M
-  M --> R[🎬 Render]
-  R --> Q[🛡️ Review]
-  Q -->|Changes requested| S
-  Q -->|Ready| O[📦 Deliver]
-```
+DirectorX helps turn raw footage into a story you can share. Give it a creative direction and it shapes the narrative, finds the moments that matter, builds the voice track, chooses a fitting soundtrack, and brings everything together into a polished cut you can review and refine.
 
-- **Understand** — search scenes, speech, and visual content from one index.
-- **Create** — plan narration around story beats, then ground them to real source intervals.
-- **Polish** — adjust music, timing, and captions without rebuilding the whole edit.
-- **Deliver** — keep the storyboard, selected clips, soundtrack, video, and review together.
+**Find the story in your footage.** Start with a clear brief instead of a timeline full of manual searching. DirectorX understands what is happening across your video, surfaces the scenes that matter, and gives the edit a coherent beginning, middle, and end.
 
-## Try it in four steps
+**Create a script with purpose.** Turn your direction into a storyboard with clear beats, meaningful narration, and a pace that keeps the audience moving through the story.
 
-**1. Install** Python 3.11+, FFmpeg, and DirectorX.
+**Put the right picture behind every word.** Each beat is matched to a source moment that supports its meaning. Your own footage stays searchable, and the edit feels intentional rather than assembled from convenient clips.
+
+**Finish with sound and a cut you can improve.** A fitting soundtrack, balanced voice and music, and a final review bring the first version together. Ask for changes to the picture, narration, or timing without starting again.
+
+## Agent roles
+
+| Agent | Responsibility |
+| --- | --- |
+| Director Agent | Brief, delegation, decisions, and approval |
+| Footage Analyst Agent | Shot/scene understanding and searchable evidence |
+| Screenwriter Agent | Narrative structure and narration text |
+| Narration Agent | Voice synthesis and timing measurement |
+| Grounding Agent | Exact source intervals for each beat |
+| Sound Agent | Whole-edit music selection and mix intent |
+| Render Agent | Deterministic FFmpeg assembly |
+| Review Agent | Independent review of the rendered video |
+
+## Quick start
+
+### Requirements
+
+- Python 3.11+, `ffmpeg`, and `ffprobe` on `PATH`.
+- An OpenAI-compatible VLM endpoint and an OpenAI-compatible LLM endpoint.
+- At least one audio file under `media/music/`. Supported: `.mp3`, `.wav`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.opus`, `.wma`, `.aiff`.
+
+Music folders are scanned recursively; hidden files are ignored. The first run may download CLIP, sentence-transformers, and CLAP checkpoints. Whisper is optional.
+
+### Install
 
 ```bash
 git clone https://github.com/savebees/DirectorX.git
 cd DirectorX
+
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+# Optional: for Whisper ASR.
+.venv/bin/python -m pip install -r requirements-asr.txt
 ```
 
-**2. Set up** two OpenAI-compatible model endpoints and a music folder.
+Credentials come from environment variables; `.env` is not loaded automatically.
 
 ```bash
 cp .env.example .env
-# Add VLM_API_KEY and LLM_API_KEY to .env.
-set -a; source .env; set +a
+set -a
+source .env
+set +a
 ```
 
-Place footage in `media/videos/` and at least one supported audio file in `media/music/`.
+- `VLM_API_KEY` — captioning, grounding, and review with the default Qwen3-VL provider.
+- `LLM_API_KEY` — scene tags, story structure, and screenwriting with the default LLM provider.
 
-Supported: `.mp3`, `.wav`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.opus`, `.wma`, `.aiff`. Subfolders work.
+Change provider URLs, model names, and key variable names in [`config.toml`](config.toml).
 
-If you are using Whisper, install `requirements-asr.txt`.
+### Prepare and run
 
-**3. Prepare** the music index and select the subtitle source in [`config.toml`](config.toml).
-
-Set `transcription.subtitle_path` to an existing SRT, or choose `embedded`, `whisper`, or `none`.
-
-```bash
-.venv/bin/python -m directorx.cli.music_index
-.venv/bin/python -m directorx.cli.check --video media/videos/example.mp4
-```
-
-**4. Make** your first cut. Replace the brief and video path with your own.
+- Put source video in `media/videos/` or manage it with the [media library](docs/guide.md#media-library).
+- Put music in `media/music/`; genre or artist subfolders are supported.
+- In [`config.toml`](config.toml), set `transcription.subtitle_path` to a real subtitle, or choose `provider = "embedded"`, `"whisper"`, or `"none"`.
 
 ```bash
+.venv/bin/python -m directorx.cli.music_index --config config.toml
+
+.venv/bin/python -m directorx.cli.check \
+  --config config.toml \
+  --video media/videos/example.mp4
+
 .venv/bin/python -m directorx.cli.run \
+  --config config.toml \
   --video media/videos/example.mp4 \
-  --brief "Explain how the harbor changed after the storm." \
+  --brief "Explain the key relationship and turning point in this footage." \
   --target-duration 60
 ```
 
-The finished video and supporting files are saved under `artifacts/<project>/`.
+- `--brief-file` accepts a longer brief; repeat `--constraint` for editorial requirements.
+- `--project-id` chooses the output directory. Use a fresh ID for a new render; completed IDs are not reused.
+- Repeat `--video` to combine sources in the listed order. `cli.check` accepts the same input.
+- `--resume` restores omitted inputs from a blocked run's checkpoint. Supplied inputs must match the original run.
 
-Use a new `--project-id` for each new cut. If a stage is interrupted, rerun with the same project ID and `--resume`.
+## Explore the workflow
 
-The first run may download CLIP, sentence-transformers, and CLAP.
+The Quick start above makes one cut. The [user guide](docs/guide.md) covers the rest in depth:
 
-## Beyond the first cut
+- [Music](docs/guide.md#music) — ranked candidates, a manual `--music-track` choice, and index freshness.
+- [Subtitles](docs/guide.md#subtitles) — sentence-aware captions, timing, and configurable styling.
+- [Review and revisions](docs/guide.md#review-and-revisions) — deterministic checks, VLM context, and combined repairs.
+- [Output files](docs/guide.md#output-files) — everything saved under `artifacts/<project>/`.
+- [Delivery checks](docs/guide.md#delivery-checks) — `--project` validation and a readable handoff report.
+- [Media library](docs/guide.md#media-library) — managed ingest, reference bins, schemas, sidecars, CSV, notes, annotations, and selects.
 
-| Need | DirectorX gives you |
-| --- | --- |
-| **Find the right shot** | Search scenes across footage; each beat links to exact source intervals. |
-| **Organize a large library** | Copy, move, or reference media in place; add tags, notes, sidecars, CSV metadata, and select lists. |
-| **Shape the sound** | Compare ranked music candidates, specify a track, and inspect its score. |
-| **Make captions comfortable to read** | Sentence-aware splitting, orientation-aware sizing, and configurable subtitle styling. |
-| **Refine without starting over** | Review feedback targets picture, narration, or timing; mixed issues share one repair round. |
-| **Hand off a finished edit** | Check the video and project dependencies, and generate a project report. |
+## Configuration
 
-Read the [English user guide](docs/guide.md) or [中文使用指南](docs/guide.zh-CN.md) for media-library workflows, music and caption controls, revision routing, configuration, and output files.
+The guide explains [configuration options](docs/guide.md#configuration), including provider settings, audio formats, subtitle styling, and local model caches.
 
-## Built for inspection, not a black box
+## Standalone indexing
 
-- **Every beat has evidence**: a narration line, visual intent, and a source-backed clip.
-- **Every choice is visible**: ranked music, measured narration, and review issues are persisted as JSON.
-- **Recovery is a normal workflow**: checkpoints restore completed work, while revisions keep the previous cut.
+Warm the footage cache or inspect scene extraction without running the edit:
 
-Agents collaborate through a [LangGraph workflow](docs/langgraph-workflow.mmd): Director, Footage Analyst, Screenwriter, Narration, Grounding, Sound, Render, and Review.
+```bash
+.venv/bin/python -m directorx.cli.index --config config.toml --video media/videos/example.mp4
+```
 
-## Develop and contribute
+The command prints the scene count and paths to `index.json` and `search.sqlite3`.
+
+## Repository layout
+
+```text
+directorx/agents/         Director and specialist agents
+directorx/coordination/   Contracts, permissions, and context storage
+directorx/indexing/       Shot detection, captions, tags, and search
+directorx/media/          Catalog, metadata, annotations, and selects
+directorx/rendering/      Subtitles, review context, FFmpeg execution
+directorx/services/       LLM, VLM, TTS, music, and delivery adapters
+directorx/cli/            Operational commands
+tests/                    Contract and capability tests
+```
+
+## Development
 
 ```bash
 .venv/bin/python -m pip install -r requirements-dev.txt
-.venv/bin/python -m ruff format --check .
-.venv/bin/python -m ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
 .venv/bin/python -m pytest -q
 ```
 
-The project runs from the repository root. Tests use fakes for model providers and media engines; they do not need API keys or a real video. Issues and pull requests are welcome in [savebees/DirectorX](https://github.com/savebees/DirectorX/issues).
+The repository runs from its root without a build step. Provider and media-engine tests use fakes and do not need API keys or a real video.
 
-## Credits and license
+## Acknowledgement
 
-Shot detection uses [PySceneDetect](https://www.scenedetect.com/). Music embeddings use [LAION larger_clap_music](https://huggingface.co/laion/larger_clap_music). Scene-index design draws on [Google Cloud Video Intelligence](https://cloud.google.com/video-intelligence) and [Azure AI Video Indexer](https://learn.microsoft.com/azure/azure-video-indexer/).
+Scene-index fields were informed by the visual, speech, label, object, and topic metadata in [Google Cloud Video Intelligence](https://cloud.google.com/video-intelligence) and [Azure AI Video Indexer](https://learn.microsoft.com/azure/azure-video-indexer/).
 
-[Apache License 2.0](LICENSE) · [Configuration](config.toml) · [中文 README](README.zh-CN.md)
+Shot detection uses [PySceneDetect](https://www.scenedetect.com/). Music embeddings use [LAION larger_clap_music](https://huggingface.co/laion/larger_clap_music).
+
+## License
+
+[Apache License 2.0](LICENSE)

@@ -1,121 +1,166 @@
 <h1 align="center"><img src="assets/directorx-logo.png" alt="DirectorX logo" width="64" height="64" valign="middle"> DirectorX</h1>
 
-<p align="center"><strong>把原始素材，变成可以继续编辑的故事。</strong></p>
+<p align="center"><em>一个由导演 Agent 主导的视频剪辑多智能体系统。</em></p>
 
-<p align="center"><a href="README.md">English</a> | 简体中文</p>
+<p align="center"><a href="README.md"><ins>English</ins></a> | 简体中文</p>
 
-把素材和一段创作 brief 交给 DirectorX。
+<p align="center">
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+"></a>
+  <a href="https://langchain-ai.github.io/langgraph/"><img src="https://img.shields.io/badge/LangGraph-workflow-1C3C3C?style=flat-square&logo=python&logoColor=white" alt="LangGraph workflow"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2ea44f?style=flat-square" alt="Apache 2.0 license"></a>
+</p>
 
-它会搭建故事、撰写并配好旁白、寻找匹配的画面、选择音乐，并渲染一条可审核的成片。
+DirectorX 会把本地素材和一段创作 brief 做成带旁白、可修改的成片。智能体会理解素材、组织结构、为每个 beat 找准源片段、选配乐、渲染并检查成片。
 
-**把拍了一整天的内容，变成一个不用从零手动剪的故事。**
+## ⭐ 亮点
 
-> `media/videos/` + *“讲清楚暴风雨过后，这个港口发生了什么变化。”* → 60 秒带旁白的初剪，附源片段依据、配乐、字幕和审核报告。
+- **Brief → 分镜 → 成片** — 可复现的工作流，而不是一次性的提示词。
+- **有证据的素材检索** — 镜头、场景、描述、字幕、转写和内容指纹。
+- **多方式素材管理** — 文件夹规则、附属文件、CSV、备注、字幕、标签和选片。
+- **可调整声音与画面** — 配乐候选、有内容的审核上下文，以及针对性的修订。
+- **可交付的结果** — 可读产物、交付检查和项目速览报告。
 
-## 它怎么工作
+## 核心能力
 
-```mermaid
-flowchart TB
-  F[🎞️ 素材 + brief] --> U[🔎 理解场景]
-  U --> S[📝 写分镜]
-  S --> N[🎙️ 旁白 + 字幕]
-  S --> G[🎯 匹配画面]
-  N --> M[🎵 选择配乐]
-  G --> M
-  M --> R[🎬 渲染]
-  R --> Q[🛡️ 审核]
-  Q -->|需要修改| S
-  Q -->|可以交付| O[📦 交付]
-```
+DirectorX 帮你把原始素材整理成一条可以分享的故事。从一个创作方向出发，它会梳理叙事、找出真正重要的画面、生成旁白、选择合适的音乐，并将这些内容组合成一条可以审核和继续优化的成片。
 
-- **理解** — 在一个索引中检索场景、语音和画面内容。
-- **创作** — 围绕故事 beat 规划旁白，再对应到源视频中的真实片段。
-- **打磨** — 调整音乐、节奏与字幕，不必重新从零剪。
-- **交付** — 把分镜、选中的片段、配乐、成片和审核记录一起留下。
+**从素材中找到故事。** 不用先面对一条需要手动翻找的时间线。DirectorX 会理解视频中的画面和语音内容，找出值得保留的场景，并帮助故事形成清晰的起承转合。
 
-## 四步上手
+**写出有目的的脚本。** 将你的创作方向整理成节奏清楚的 storyboard，为每个 beat 配上有意义的旁白，让观众顺着故事自然看下去。
 
-**1. 安装：准备 Python 3.11+、FFmpeg 和 DirectorX。**
+**让每句话都有对应的画面。** 每个 beat 都会匹配能够支撑其含义的源视频时刻。自己的素材也能随时检索，让成片看起来是经过设计的表达，而不是把方便找到的片段简单拼在一起。
+
+**用声音完成一条可以继续优化的成片。** 合适的配乐、平衡的人声与音乐，再加上最后的成片检查，让第一版有完整的观看体验。需要改画面、旁白或节奏时，不必从头再来。
+
+## Agent 分工
+
+| Agent | 负责内容 |
+| --- | --- |
+| Director Agent | brief、任务分派、决策和批准 |
+| Footage Analyst Agent | 镜头/场景理解与可检索素材证据 |
+| Screenwriter Agent | 叙事结构与旁白文案 |
+| Narration Agent | 语音合成与时长测量 |
+| Grounding Agent | 为每个 beat 定位精确源片段 |
+| Sound Agent | 整条成片的音乐选择与混音意图 |
+| Render Agent | 确定性的 FFmpeg 组装 |
+| Review Agent | 独立检查渲染后的视频 |
+
+## 快速开始
+
+### 环境要求
+
+- Python 3.11+，`PATH` 中有 `ffmpeg` 和 `ffprobe`。
+- 一个 OpenAI 兼容的 VLM 服务和一个 OpenAI 兼容的 LLM 服务。
+- `media/music/` 下至少一个受支持的音频文件：`.mp3`、`.wav`、`.m4a`、`.aac`、`.flac`、`.ogg`、`.opus`、`.wma`、`.aiff`。
+
+音乐子目录会递归扫描，忽略隐藏文件。首次运行可能下载 CLIP、sentence-transformers 和 CLAP；Whisper 可选。
+
+### 安装
 
 ```bash
 git clone https://github.com/savebees/DirectorX.git
 cd DirectorX
+
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+# 可选：使用 Whisper ASR 时安装。
+.venv/bin/python -m pip install -r requirements-asr.txt
 ```
 
-**2. 配置：连接两个 OpenAI 兼容的模型服务，准备一个音乐文件夹。**
+密钥从环境变量读取，不会自动加载 `.env`。
 
 ```bash
 cp .env.example .env
-# 在 .env 中填写 VLM_API_KEY 和 LLM_API_KEY。
-set -a; source .env; set +a
+set -a
+source .env
+set +a
 ```
 
-把素材放到 `media/videos/`，在 `media/music/` 中至少放一个受支持的音频文件。
+- `VLM_API_KEY` — 默认 Qwen3-VL 服务的描述、画面定位和审核请求。
+- `LLM_API_KEY` — 默认 LLM 服务的场景标签、故事结构和脚本请求。
 
-支持：`.mp3`、`.wav`、`.m4a`、`.aac`、`.flac`、`.ogg`、`.opus`、`.wma`、`.aiff`；子文件夹也可。
+服务地址、模型和环境变量名在 [`config.toml`](config.toml) 中修改。
 
-若要用 Whisper，安装 `requirements-asr.txt`。
+### 准备素材并运行
 
-**3. 准备素材：建立音乐索引，在 [`config.toml`](config.toml) 中选择字幕来源。**
-
-将 `transcription.subtitle_path` 指向现有 SRT，或将 `provider` 设为 `embedded`、`whisper` 或 `none`。
-
-```bash
-.venv/bin/python -m directorx.cli.music_index
-.venv/bin/python -m directorx.cli.check --video media/videos/example.mp4
-```
-
-**4. 做成片：把下面的 brief 和素材路径换成你的。**
+- 把源视频放入 `media/videos/`，或使用[素材库](docs/guide.zh-CN.md#面向专业剪辑师的素材库)管理。
+- 把音乐放入 `media/music/`；可按 `action/`、`ambient/` 等子目录分类。
+- 在 [`config.toml`](config.toml) 中把 `transcription.subtitle_path` 改成真实字幕路径，或将 `provider` 设为 `"embedded"`、`"whisper"` 或 `"none"`。
 
 ```bash
+.venv/bin/python -m directorx.cli.music_index --config config.toml
+
+.venv/bin/python -m directorx.cli.check \
+  --config config.toml \
+  --video media/videos/example.mp4
+
 .venv/bin/python -m directorx.cli.run \
+  --config config.toml \
   --video media/videos/example.mp4 \
-  --brief "讲清楚暴风雨过后，这个港口发生了什么变化。" \
+  --brief "讲清楚这段素材中的人物关系和转折。" \
   --target-duration 60
 ```
 
-成片和辅助文件保存在 `artifacts/<project>/`。
+- `--brief-file` 接受较长 brief；`--constraint` 可重复传入。
+- `--project-id` 指定输出目录。新成片使用新 ID，已完成 ID 不会复用。
+- 重复传入 `--video` 按列出顺序合并多段素材；`cli.check` 同样支持。
+- `--resume` 从阻塞处检查点恢复省略的输入；续跑时重新传入的输入必须与原次一致。
 
-新的成片使用新的 `--project-id`。若某阶段中断，用同一项目 ID 加 `--resume` 续跑。
+## 继续了解工作流
 
-首次运行可能下载 CLIP、sentence-transformers 和 CLAP。
+快速开始会带你做出第一条成片。[使用指南](docs/guide.zh-CN.md)进一步说明各环节：
 
-## 初剪之后，还能做什么
+- [配乐](docs/guide.zh-CN.md#配乐) — 比较候选、用 `--music-track` 手动选曲，了解索引何时需要更新。
+- [字幕](docs/guide.zh-CN.md#字幕) — 按句拆分、逐词时间、横竖屏字号边距和样式设置。
+- [审核与修订](docs/guide.zh-CN.md#审核与修订) — 确定性检查、给 VLM 的上下文，以及同轮处理多类问题。
+- [输出文件](docs/guide.zh-CN.md#输出文件) — `artifacts/<project>/` 下保留了什么。
+- [交付检查](docs/guide.zh-CN.md#交付检查) — 用 `--project` 核对成片，生成可读的交付报告。
+- [素材库](docs/guide.zh-CN.md#面向专业剪辑师的素材库) — 托管入库、原地引用、文件夹规则、附属文件、CSV、备注、标注和选片。
 
-| 你想要 | DirectorX 给你 |
-| --- | --- |
-| **找到对的那一镜** | 跨素材检索场景；每个 beat 都关联到精确的源区间。 |
-| **管好大素材库** | 复制、移动或原地引用素材；用标签、备注、附属文件、CSV 与选片清单整理。 |
-| **挑出合适的音乐** | 比较配乐候选与匹配分；可以指定曲目，并查看评分依据。 |
-| **让字幕好读** | 按句拆字幕，随横竖屏调整字号边距，样式可配置。 |
-| **修订但保留已完成部分** | 审核反馈分别修画面、旁白或节奏；同轮多类问题一起处理。 |
-| **交付前心里有底** | 检查成片与项目依赖，生成可浏览的交付报告。 |
+## 配置说明
 
-完整的素材管理、配乐与字幕控制、审核修订、配置项和输出说明见 [中文使用指南](docs/guide.zh-CN.md) 或 [English user guide](docs/guide.md)。
+服务配置、模型选择、音频格式、字幕样式和本地模型缓存详见[配置说明](docs/guide.zh-CN.md#配置说明)，所有设置集中在 [`config.toml`](config.toml) 中。
 
-## 不只给一个看不透的结果
+## 单独建立素材索引
 
-- **每个 beat 都有依据** — 旁白文案、画面意图和可追溯的源片段。
-- **每个选择都看得见** — 配乐排名、旁白时长和审核问题都保存为 JSON。
-- **中断可以续，修改有记录** — 检查点恢复已完成阶段；修订保留上一版成片。
+不运行完整剪辑也可预热缓存或查看场景切分：
 
-各专业 Agent 在 [LangGraph 工作流](docs/langgraph-workflow.mmd)中协作：导演、素材分析、编剧、旁白、画面定位、声音、渲染和审核。
+```bash
+.venv/bin/python -m directorx.cli.index --config config.toml --video media/videos/example.mp4
+```
 
-## 开发与参与
+命令会输出场景数量以及 `index.json`、`search.sqlite3` 的路径。
+
+## 仓库结构
+
+```text
+directorx/agents/         Director 与专业 Agent
+directorx/coordination/   合同、权限与上下文存储
+directorx/indexing/       镜头检测、描述、标签与搜索
+directorx/media/          目录、元数据、标注与选片
+directorx/rendering/      字幕、审核上下文、FFmpeg 执行
+directorx/services/       LLM、VLM、TTS、音乐与交付适配器
+directorx/cli/            命令行入口
+tests/                    合同与能力测试
+```
+
+## 开发与测试
 
 ```bash
 .venv/bin/python -m pip install -r requirements-dev.txt
-.venv/bin/python -m ruff format --check .
-.venv/bin/python -m ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
 .venv/bin/python -m pytest -q
 ```
 
-项目直接从仓库根目录运行。测试用 fake 替代模型服务和媒体引擎；不需要 API 密钥或真实视频。欢迎在 [savebees/DirectorX](https://github.com/savebees/DirectorX/issues) 提 issue 或贡献代码。
+仓库可直接从根目录运行，无需构建。测试用 fake 替代模型服务和媒体引擎，不需要 API 密钥或真实视频。
 
-## 致谢与许可证
+## Acknowledgement
 
-镜头检测使用 [PySceneDetect](https://www.scenedetect.com/)，音乐向量使用 [LAION larger_clap_music](https://huggingface.co/laion/larger_clap_music)。素材索引设计参考 [Google Cloud Video Intelligence](https://cloud.google.com/video-intelligence) 与 [Azure AI Video Indexer](https://learn.microsoft.com/azure/azure-video-indexer/)。
+素材索引字段参考了 [Google Cloud Video Intelligence](https://cloud.google.com/video-intelligence) 与 [Azure AI Video Indexer](https://learn.microsoft.com/azure/azure-video-indexer/) 的视觉、语音、标签、对象和主题分类。
 
-[Apache License 2.0](LICENSE) · [配置](config.toml) · [English README](README.md)
+镜头检测使用 [PySceneDetect](https://www.scenedetect.com/)，音乐向量使用 [LAION larger_clap_music](https://huggingface.co/laion/larger_clap_music)。
+
+## 许可证
+
+[Apache License 2.0](LICENSE)

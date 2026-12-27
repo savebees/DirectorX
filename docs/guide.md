@@ -4,7 +4,7 @@ This guide expands the feature overview in the [English README](../README.md). S
 
 ## Contents
 
-- [Music](#music) · [Subtitles](#subtitles) · [Review and revisions](#review-and-revisions) · [Delivery](#delivery)
+- [Music](#music) · [Subtitles](#subtitles) · [Review and revisions](#review-and-revisions) · [Delivery checks](#delivery-checks)
 - [Media library](#media-library) · [Configuration](#configuration) · [Standalone indexing](#standalone-indexing)
 - [Repository layout](#repository-layout) · [Development](#development) · [Back to README](../README.md)
 
