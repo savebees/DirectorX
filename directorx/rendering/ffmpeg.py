@@ -17,6 +17,12 @@ class FFmpegRenderer:
         fps: int = 30,
         video_codec: str = "libx264",
         subtitle_font: str = "Hiragino Sans GB",
+        subtitle_font_size: int | None = None,
+        subtitle_margin_v: int | None = None,
+        subtitle_outline: float = 2.0,
+        subtitle_shadow: float = 0.0,
+        subtitle_color: str = "#FFFFFF",
+        subtitle_alignment: int = 2,
     ) -> None:
         if not subtitle_font.strip():
             raise ValueError("subtitle_font must not be empty")
@@ -29,6 +35,35 @@ class FFmpegRenderer:
         self.fps = fps
         self.video_codec = video_codec
         self.subtitle_font = subtitle_font.strip()
+        portrait = height > width
+        self.subtitle_font_size = (
+            subtitle_font_size
+            if subtitle_font_size is not None
+            else (28 if portrait else 22)
+        )
+        self.subtitle_margin_v = (
+            subtitle_margin_v
+            if subtitle_margin_v is not None
+            else (100 if portrait else 55)
+        )
+        if self.subtitle_font_size <= 0:
+            raise ValueError("subtitle_font_size must be positive")
+        if self.subtitle_margin_v < 0:
+            raise ValueError("subtitle_margin_v must be non-negative")
+        if subtitle_outline < 0 or subtitle_shadow < 0:
+            raise ValueError("subtitle outline and shadow must be non-negative")
+        if not 1 <= subtitle_alignment <= 12:
+            raise ValueError("subtitle_alignment must be between 1 and 12")
+        if not subtitle_color.startswith("#") or len(subtitle_color) not in {4, 7}:
+            raise ValueError("subtitle_color must be a #RRGGBB hex color")
+        try:
+            int(subtitle_color[1:], 16)
+        except ValueError as exc:
+            raise ValueError("subtitle_color must be a hex color") from exc
+        self.subtitle_outline = subtitle_outline
+        self.subtitle_shadow = subtitle_shadow
+        self.subtitle_color = subtitle_color[1:]
+        self.subtitle_alignment = subtitle_alignment
 
     async def render(self, plan: RenderPlan) -> Path:
         plan.output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,8 +137,11 @@ class FFmpegRenderer:
                 + subtitle_file
                 + "':force_style='FontName="
                 + self.subtitle_font
-                + ",FontSize=22,"
-                "Outline=2,Shadow=0,Alignment=2,MarginV=55'[vsub]"
+                + f",FontSize={self.subtitle_font_size},"
+                f"PrimaryColour=&H00{self.subtitle_color.upper()},"
+                f"Outline={self.subtitle_outline:g},Shadow={self.subtitle_shadow:g},"
+                f"Alignment={self.subtitle_alignment},MarginV={self.subtitle_margin_v}"
+                "'[vsub]"
             )
             video_map = "[vsub]"
         else:

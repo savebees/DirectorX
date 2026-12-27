@@ -115,6 +115,14 @@ subtitle_font_fallbacks = [
     "Microsoft YaHei",
     "SimHei",
 ]
+# Orientation-aware defaults are used when size/margin are omitted: 22/55 px
+# for 1920x1080 landscape, 28/100 px for 1080x1920 portrait.
+# subtitle_font_size = 28
+# subtitle_margin_v = 100
+subtitle_outline = 2.0
+subtitle_shadow = 0.0
+subtitle_color = "#FFFFFF"
+subtitle_alignment = 2
 
 [edit]
 target_duration_s = 60.0

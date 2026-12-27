@@ -106,9 +106,13 @@ set +a
 重复传入 `--video` 可以把多段源视频合并进同一条成片；片段会保留各自的源文件路径，时间线顺序按源视频的列出顺序排列。`directorx.cli.check` 同样支持重复 `--video` 预检多段源视频。素材索引按文件内容指纹缓存，因此同名文件或同名替换后的视频不会误用旧分镜结果。
 
 长 beat 的旁白会按句号、逗号和分句标点拆成多条字幕；英文在单词边界换行，中文按显示宽度换行，每条字幕停留在对应 beat 的旁白时间范围内。Edge TTS 的逐词时间戳保存在旁白段上，并在变速拟合后按比例修正；缺少词时间戳时按旁白时长等比例分配。
+
+字幕外观可在 `[render]` 配置：`subtitle_font_size` 与 `subtitle_margin_v` 横屏默认 22/55、竖屏/方形默认 28/100；另有 `subtitle_outline`、`subtitle_shadow`、`subtitle_color`（`#RRGGBB`）与 `subtitle_alignment`（ASS 对齐 1–12）。烧录字幕与命令行输出使用同一套样式。
 如果某个阶段被阻塞（例如临时性的服务请求失败），用 `--project-id <id> --resume --checkpoint <同一次检查点>` 重新执行即可续跑；省略的源视频、brief、constraints、目标时长和音乐索引会从检查点恢复。已完成阶段会被跳过，重试阶段会记录新的任务尝试。不加 `--resume` 复用项目 ID 会被拒绝；带输入续跑时输入必须与原次一致。
 
 VLM 审核前，确定性的 FFmpeg 检查会检测黑帧、音频静音、缺失流以及成片与时间线的时长偏差。VLM 请求同时会收到紧凑的 beat 对齐编辑上下文：每个 beat 的起止时间、叙事意图、实际旁白（或静音）、选中配乐的窗口摘要，便于发现画面、旁白与配乐错配，而不是只判断抽帧；不会发送原始时间线或完整字幕。确定性检查可在 `[review] deterministic_checks` 及各项阈值中关闭或调整。审核返回 `passed=false` 时，DirectorX 按 issue 的时间戳映射到 beat，并按 `kind` 分流修订：`visual` 只重新定位受影响的 beat，`narration` 重新合成旁白，`timing` 直接回到 editor。用 `--max-revisions` 控制轮数（默认 1，设为 0 关闭）。每轮修订的输入和输出保存在 `artifacts/<project>/revisions/`；修订版通过审核后，其产物会复制回顶层标准文件名，首版归档到 `revisions/00-original/`。
+
+若同一次审核同时报出画面、旁白和节奏问题，DirectorX 会合并为同一修订轮，按依赖顺序（grounding → narration → editor）修复，再统一渲染和审核；`revision.json` 会记录 `revision_targets` 与 `issue_kinds`，原有单一类型行为保持不变。
 
 ## 输出文件
 
@@ -129,10 +133,21 @@ artifacts/
     final.mp4
     subtitles.srt
     review.json
+    project-report.md   # 使用 --report / --project-report
     revisions/
 ```
 
 素材搜索缓存位于 `.video-index/`，按源文件内容指纹保存对应的 `index.json`、`search.sqlite3`、关键帧和阶段检查点。协调记录与 LangGraph 检查点单独保存，因此生成的清单可以直接查看或迁移。
+
+### 检查已生成项目并生成交付报告
+
+交付前可用交付模式检查已有项目，无需重新运行工作流：
+
+```bash
+.venv/bin/python -m directorx.cli.check --project artifacts/example --report
+```
+
+该模式用 ffprobe 检查最终 MP4 的音视频流与时长偏差，并核对字幕、时间线、旁白音频、配乐方案、grounding、审核状态、修订记录以及离线源素材/音乐警告。`--report` 会写出只读清单 `project-report.md`，汇总故事、beat→源区间与旁白表、选中配乐及候选排名、修订历史、交付文件和阻塞项；`directorx.cli.run --project-report` 可在有审核结果时自动生成。存在阻塞项时退出码非零。
 
 ## 配置说明
 
@@ -140,7 +155,7 @@ artifacts/
 
 不设置 `[tts] voice` 时，NarrationAgent 会从内置的 zh-CN、en-US 声库中自动选择；设置 `voice`（以及可选的 `rate`）可直接固定某个 Edge 音色，其他语言也可用这种方式。烧录字幕使用 `render.subtitle_font_fallbacks` 中第一个已安装的字体；也可以设置 `render.subtitle_font` 强制指定。`directorx.cli.check` 会在没有可用中文（CJK）字幕字体时给出提示。
 
-`transcription.provider = "auto"` 时，系统依次尝试配置的外挂字幕、视频内嵌文本轨道和 faster-whisper。场景合并使用本地 CLIP 相似度；语义检索结合 SQLite FTS5 和稠密向量重排。音乐库变化后需要重新生成 `music-index.json`。CLAP 模型会下载到 Hugging Face 默认缓存目录，不会复制进仓库。
+`transcription.provider = "auto"` 时，系统依次尝试配置的外挂字幕、视频内嵌文本轨道和 faster-whisper。场景合并使用本地 CLIP 相似度；语义检索结合 SQLite FTS5 和稠密向量重排。音乐索引采样每个曲目一次，并记录 SHA-256 音乐库指纹（路径与文件字节）；`directorx.cli.check` 会提示过期索引，增删或移动曲目后用 `python -m directorx.cli.music_index --force` 原子刷新。CLAP 模型会下载到 Hugging Face 默认缓存目录，不会复制进仓库。
 
 ## 面向专业剪辑师的素材库
 

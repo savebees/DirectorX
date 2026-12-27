@@ -95,6 +95,16 @@ def create_director(
         artifacts_dir=artifacts_dir,
     )
     render_width, render_height = config.render.dimensions
+    subtitle_font_size = (
+        config.render.subtitle_font_size
+        if config.render.subtitle_font_size is not None
+        else (28 if render_height > render_width else 22)
+    )
+    subtitle_margin_v = (
+        config.render.subtitle_margin_v
+        if config.render.subtitle_margin_v is not None
+        else (100 if render_height > render_width else 55)
+    )
     subtitle_font = (
         choose_subtitle_font(
             config.render.subtitle_font,
@@ -129,10 +139,22 @@ def create_director(
                 fps=config.render.fps,
                 video_codec=config.render.video_codec,
                 subtitle_font=subtitle_font,
+                subtitle_font_size=subtitle_font_size,
+                subtitle_margin_v=subtitle_margin_v,
+                subtitle_outline=config.render.subtitle_outline or 0.0,
+                subtitle_shadow=config.render.subtitle_shadow or 0.0,
+                subtitle_color=config.render.subtitle_color or "#FFFFFF",
+                subtitle_alignment=config.render.subtitle_alignment,
             ),
             artifacts_dir=artifacts_dir,
             width=render_width,
             height=render_height,
+            subtitle_font_size=subtitle_font_size,
+            subtitle_margin_v=subtitle_margin_v,
+            subtitle_outline=config.render.subtitle_outline or 0.0,
+            subtitle_shadow=config.render.subtitle_shadow or 0.0,
+            subtitle_color=config.render.subtitle_color or "#FFFFFF",
+            subtitle_alignment=config.render.subtitle_alignment,
         ),
         review_agent=create_review_agent(config),
         artifacts_dir=artifacts_dir,

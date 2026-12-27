@@ -8,8 +8,11 @@ import shutil
 from pathlib import Path
 
 from directorx.config import AppConfig
+from directorx.core.models import MusicIndex, MusicTrack
+from directorx.delivery import inspect_project, render_project_report
 from directorx.rendering.fonts import choose_subtitle_font
 from directorx.services.providers import MUSIC_FILE_SUFFIXES, discover_music_files
+from directorx.services.sound import music_index_freshness
 
 REQUIRED_PACKAGES = {
     "pydantic": "pydantic",
@@ -28,6 +31,14 @@ REQUIRED_PACKAGES = {
 
 def _check(args: argparse.Namespace) -> int:
     config = AppConfig.load(args.config)
+    if getattr(args, "project", None) is not None:
+        if getattr(args, "video", None):
+            print(
+                "BLOCKER=--project cannot be combined with --video; "
+                "use one mode at a time"
+            )
+            return 1
+        return _check_project(args)
     failures: list[str] = []
 
     for distribution, module in REQUIRED_PACKAGES.items():
@@ -84,6 +95,32 @@ def _check(args: argparse.Namespace) -> int:
         music_index = config.resolve(config.paths.artifacts_dir) / "music-index.json"
     if not music_index.is_file():
         failures.append(f"music index does not exist: {music_index.resolve()}")
+    else:
+        try:
+            indexed = MusicIndex.model_validate_json(
+                music_index.read_text(encoding="utf-8")
+            )
+            tracks = [
+                MusicTrack(
+                    path=path,
+                    title=path.stem,
+                    duration_s=1.0,
+                )
+                for path in music_files
+            ]
+            reasons = music_index_freshness(
+                indexed,
+                tracks,
+                model_name=config.sound.embedding_model,
+            )
+        except Exception as exc:
+            failures.append(f"music index is unreadable: {exc}")
+        else:
+            if reasons:
+                failures.append(
+                    "music index is stale (" + "; ".join(reasons) + "); "
+                    "rerun directorx.cli.music_index --force"
+                )
 
     for video in videos:
         print(f"VIDEO={video}")
@@ -107,18 +144,56 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--config", type=Path, default=Path("config.toml"))
     value.add_argument(
         "--video",
-        required=True,
         action="append",
         type=Path,
-        help="Source video; repeat to check several sources",
+        help="Source video; repeat to check several sources (not with --project)",
     )
     value.add_argument("--music-index", type=Path)
+    value.add_argument(
+        "--project",
+        type=Path,
+        help=(
+            "Check a finished project directory (final video, subtitles, "
+            "timeline, narration, review) instead of run prerequisites"
+        ),
+    )
+    value.add_argument(
+        "--report",
+        action="store_true",
+        help="With --project, also write project-report.md in the project directory",
+    )
     return value
 
 
 def main() -> None:
-    raise SystemExit(_check(parser().parse_args()))
+    parser_instance = parser()
+    args = parser_instance.parse_args()
+    if args.project is None and not args.video:
+        parser_instance.error("--video is required unless --project is used")
+    raise SystemExit(_check(args))
 
 
 if __name__ == "__main__":
     main()
+
+
+def _check_project(args: argparse.Namespace) -> int:
+    project = args.project.expanduser().resolve()
+    if getattr(args, "report", False):
+        report_path, issues = render_project_report(project)
+        print(f"REPORT={report_path}")
+        issues, facts = inspect_project(project)
+    else:
+        issues, facts = inspect_project(project)
+    blocking = [issue for issue in issues if issue.severity == "error"]
+    print(f"PROJECT={project}")
+    for issue in issues:
+        print(f"{issue.severity.upper()}={issue.code}: {issue.message}")
+    for key in ("duration_s", "review_passed", "video_bytes"):
+        if key in facts:
+            print(f"{key.upper()}={facts[key]}")
+    if blocking:
+        print("STATUS=BLOCKED")
+        return 1
+    print("STATUS=READY")
+    return 0

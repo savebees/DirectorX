@@ -369,6 +369,9 @@ class MusicIndex(BaseModel):
     model_name: str
     embedding_dimension: int = Field(gt=0)
     entries: list[MusicIndexEntry]
+    # Optional freshness provenance for libraries without version metadata.
+    library_fingerprint: str | None = None
+    library_file_count: int | None = Field(default=None, ge=0)
 
 
 class MusicCandidate(BaseModel):
@@ -485,6 +488,12 @@ class RenderPlan(BaseModel):
     output_path: Path
     target_duration_s: float = Field(gt=0)
     subtitle_path: Path | None = None
+    subtitle_font_size: int = Field(default=22, gt=0)
+    subtitle_margin_v: int = Field(default=55, ge=0)
+    subtitle_outline: float = Field(default=2.0, ge=0)
+    subtitle_shadow: float = Field(default=0.0, ge=0)
+    subtitle_color: str = "#FFFFFF"
+    subtitle_alignment: int = Field(default=2, ge=1, le=12)
 
     @property
     def duration_s(self) -> float:

@@ -167,3 +167,27 @@ def test_cli_music_track_option_is_passed_to_workflow(
     asyncio.run(run_cli._run(args))
     assert captured["music_track"] == "Long"
     assert captured["resume"] is False
+
+
+def test_cli_parses_project_report_flag() -> None:
+    args = run_cli.parser().parse_args(
+        [
+            "--video",
+            "movie.mp4",
+            "--brief",
+            "Report it",
+            "--project-report",
+        ]
+    )
+    run_cli._validate_arguments(run_cli.parser(), args)
+    assert args.project_report is True
+
+
+def test_check_rejects_project_and_video_together(capsys) -> None:
+    from directorx.cli import check as check_cli
+
+    args = check_cli.parser().parse_args(
+        ["--project", "artifacts/demo", "--video", "movie.mp4"]
+    )
+    assert check_cli._check(args) == 1
+    assert "cannot be combined" in capsys.readouterr().out

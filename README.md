@@ -106,9 +106,13 @@ To choose a soundtrack yourself, add `--music-track "Track title"` (or a filenam
 Pass `--video` more than once to combine several source videos into one edit; clips keep their own source path and final order follows the order you list the sources. `directorx.cli.check` accepts the same repeated `--video`. Footage indexes are cached by source content fingerprint, so two files with the same name (or a same-name replacement) never share stale scenes.
 
 Generated subtitles split long beats at sentence and clause punctuation, wrap English at word boundaries and CJK by display width, and stay within each beat’s narration span; TTS word-boundary timings are stored on narration segments and reused after any safe tempo fitting so cue starts align to speech when available. Without word timings, proportional timing is used.
+
+Subtitle appearance is configurable under `[render]`: `subtitle_font_size` and `subtitle_margin_v` default to 22/55 for landscape and 28/100 for portrait/square; override with positive values, and tune `subtitle_outline`, `subtitle_shadow`, `subtitle_color` (`#RRGGBB`), and `subtitle_alignment` (ASS alignment 1–12). Burned in captions use the same styles shown by the CLI.
  If a stage is blocked (for example by a transient provider error), rerun with `--project-id <id> --resume --checkpoint <same checkpoint>`; omitted videos, brief, constraints, target duration, and music index are restored from the checkpoint. Completed stages are skipped and retried stages record new task attempts. Reusing a project id without `--resume` is rejected; inputs supplied with `--resume` must match the original run.
 
 Before VLM review, deterministic FFmpeg checks inspect the rendered MP4 for black frames, audio silence, missing streams, and duration drift against the edit timeline. The VLM request also receives a compact beat-aligned edit context: each beat’s start/end, narrative intent, actual narration text (or silence), and a summary of selected music windows; this lets it flag mismatches between the storyboard, narration, and picture instead of judging frames alone. No raw timelines or full subtitles are sent. Toggle and tune deterministic checks under `[review] deterministic_checks` and its thresholds. When review returns `passed=false`, DirectorX maps issue timestamps back to beats and routes by issue `kind`: `visual` re-grounds flagged beats, `narration` re-synthesizes narration, and `timing` returns directly to the editor. Control rounds with `--max-revisions` (default 1; use 0 to disable). Each round's inputs and outputs live under `artifacts/<project>/revisions/`; when a revised cut passes, its files are copied back to the canonical top-level names and the first cut is archived under `revisions/00-original/`.
+
+When one review reports visual, narration, and timing problems together, DirectorX creates one revision round and runs the affected repairs in dependency order (grounding → narration → editor), then renders and reviews once. The round records `revision_targets` and `issue_kinds` in `revision.json`; existing single-kind behavior is unchanged.
 
 ## Outputs
 
@@ -129,10 +133,21 @@ artifacts/
     final.mp4
     subtitles.srt
     review.json
+    project-report.md   # with --report / --project-report
     revisions/
 ```
 
 The searchable footage cache lives under `.video-index/` and contains `index.json`, `search.sqlite3`, keyframes, and model checkpoints keyed by source content fingerprint. Coordination records and LangGraph checkpoints are stored separately so the manifests remain easy to inspect or move.
+
+### Check a finished project and produce a handoff report
+
+Use the delivery mode to verify a project before sharing it, without starting a new run:
+
+```bash
+.venv/bin/python -m directorx.cli.check --project artifacts/example --report
+```
+
+This checks the final MP4 with ffprobe (video/audio streams and duration drift), subtitle file, timeline, narration audio, sound plan, grounding, review status, revision records, and offline source/music warnings. `--report` writes a read-only `project-report.md` summarizing the storyboard, beat → source range and narration table, selected music and ranked candidates, revision history, deliverables, and blockers. Add `--project-report` to `directorx.cli.run` to generate it automatically when a run has review output. Exit status is non-zero for blocking problems.
 
 ## Configuration
 
@@ -140,7 +155,7 @@ The searchable footage cache lives under `.video-index/` and contains `index.jso
 
 Leave `[tts] voice` unset to let NarrationAgent pick from the built-in zh-CN and en-US voice catalogs; set `voice` (and optionally `rate`) to pin a specific Edge voice, which also works for other languages. Burned-in subtitles use the first installed family in `render.subtitle_font_fallbacks`; set `render.subtitle_font` to force one. `directorx.cli.check` reports when no usable CJK subtitle font is installed.
 
-Transcription with `provider = "auto"` tries the configured sidecar subtitle, then an embedded text track, then faster-whisper. Scene grouping uses local CLIP similarity; semantic search combines SQLite FTS5 with dense-vector reranking. Music indexing samples each track once, so refresh `music-index.json` after changing the library. The CLAP checkpoint is downloaded to the normal Hugging Face cache and is not copied into the repository.
+Transcription with `provider = "auto"` tries the configured sidecar subtitle, then an embedded text track, then faster-whisper. Scene grouping uses local CLIP similarity; semantic search combines SQLite FTS5 with dense-vector reranking. Music indexing samples each track once and records a SHA-256 library fingerprint (paths + file bytes), so `directorx.cli.check` reports stale music; rebuild explicitly and atomically with `python -m directorx.cli.music_index --force` after changing or moving songs. The CLAP checkpoint is downloaded to the normal Hugging Face cache and is not copied into the repository.
 
 ## Media library for professional editors
 

@@ -62,9 +62,11 @@ class WorkflowState(TypedDict, total=False):
     review_passed: bool
     run_attempt: int
     revision_count: int
-    revision_dir: str | None
-    revision_beats: list[str]
-    revision_target: str | None
+    revision_dir: Annotated[str | None, _last_value]
+    revision_beats: Annotated[list[str], _last_value]
+    revision_target: Annotated[str | None, _last_value]
+    revision_targets: Annotated[list[str], _last_value]
+    revision_kinds: Annotated[list[str], _last_value]
 
 
 _STAGE_ARTIFACTS: dict[str, tuple[str, ...]] = {
@@ -142,7 +144,7 @@ class DirectorWorkflow:
         builder.add_conditional_edges(
             "media_join",
             self._media_join_route,
-            {"continue": "editor", "stop": END},
+            {"continue": "editor", "revise": "revision", "stop": END},
         )
         builder.add_conditional_edges(
             "editor",
@@ -254,6 +256,12 @@ class DirectorWorkflow:
                     previous_values.get("revision_beats", [])
                 )
                 initial["revision_target"] = previous_values.get("revision_target")
+                initial["revision_targets"] = list(
+                    previous_values.get("revision_targets", [])
+                )
+                initial["revision_kinds"] = list(
+                    previous_values.get("revision_kinds", [])
+                )
                 # Passing "" clears the previous blocked message via the merge
                 # reducer; a newly blocked stage will replace it with its own.
                 initial["error"] = ""
@@ -401,6 +409,8 @@ class DirectorWorkflow:
             "revision_dir": None,
             "revision_beats": [],
             "revision_target": None,
+            "revision_targets": [],
+            "revision_kinds": [],
         }
 
     @staticmethod
@@ -455,7 +465,10 @@ class DirectorWorkflow:
         if self._stage_completed(state, "narration"):
             return {}
         revision_dir = state.get("revision_dir")
-        if revision_dir is not None and state.get("revision_target") == "narration":
+        if revision_dir is not None and (
+            state.get("revision_target") == "narration"
+            or "narration" in state.get("revision_targets", [])
+        ):
             revision_path = Path(revision_dir)
             storyboard_ref = revision_path / "narration-storyboard.json"
             if not storyboard_ref.is_file():
@@ -774,12 +787,17 @@ class DirectorWorkflow:
 
     @staticmethod
     def _media_join_route(state: WorkflowState) -> str:
-        return (
-            "continue"
-            if state.get("statuses", {}).get("grounding") == "completed"
-            and state.get("statuses", {}).get("sound") == "completed"
-            else "stop"
-        )
+        statuses = state.get("statuses", {})
+        if (
+            statuses.get("grounding") != "completed"
+            or statuses.get("sound") != "completed"
+        ):
+            return "stop"
+        targets = list(state.get("revision_targets") or [])
+        for stage in targets:
+            if statuses.get(stage) != "completed":
+                return "revise"
+        return "continue"
 
     def _ensure_project_memory(
         self, project_id: str, brief: str, constraints: list[str]
@@ -858,12 +876,23 @@ class DirectorWorkflow:
 
     @staticmethod
     def _revision_target_route(state: WorkflowState) -> str:
+        targets = list(state.get("revision_targets") or [])
+        if targets:
+            for stage in targets:
+                if state.get("statuses", {}).get(stage) != "completed":
+                    return stage
+            return "stop"
         target = state.get("revision_target")
         if target in {"grounding", "narration", "editor"}:
             return target
         return "stop"
 
     async def _revise(self, state: WorkflowState) -> WorkflowState:
+        # Once a combined repair plan exists, subsequent stage hand-offs go
+        # directly to the next pending target through the router, not by making
+        # another revision round.
+        if state.get("revision_targets") and state.get("current_stage") != "review":
+            return {"current_stage": "revision"}
         artifacts = state["artifacts"]
         storyboard = Storyboard.model_validate_json(
             Path(artifacts["storyboard"]).read_text(encoding="utf-8")
@@ -882,19 +911,21 @@ class DirectorWorkflow:
             "narration": "narration",
             "timing": "editor",
         }
-        selected_kind = next(
-            (
-                kind
-                for kind in ("visual", "narration", "timing")
-                if any(issue.kind == kind for issue in report.issues)
-            ),
-            None,
-        )
-        if selected_kind is None:
+        actionable = [issue for issue in report.issues if issue.kind in kind_targets]
+        selected_kinds = [
+            kind
+            for kind in ("visual", "narration", "timing")
+            if any(issue.kind == kind for issue in actionable)
+        ]
+        targets_ordered = [kind_targets[kind] for kind in selected_kinds]
+        # The editor must run after grounding and narration have their repaired
+        # prerequisites, irrespective of kind priority in the report.
+        stage_order = {"grounding": 0, "narration": 1, "editor": 2}
+        targets_ordered.sort(key=lambda stage: stage_order[stage])
+        if not targets_ordered:
             return {"error": "Revision blocked: review issues have no actionable kind."}
-        target = kind_targets[selected_kind]
         selected_issues = [
-            issue for issue in report.issues if issue.kind == selected_kind
+            issue for issue in actionable if issue.kind in selected_kinds
         ]
         selected_report = report.model_copy(update={"issues": selected_issues})
         affected = self._affected_beat_ids(timeline, selected_report)
@@ -905,21 +936,25 @@ class DirectorWorkflow:
         revision_dir.mkdir(parents=True)
         if count == 1:
             self._save_original_artifacts(revision_dir.parent / "00-original")
-        feedback = " ".join(issue.description.strip() for issue in selected_issues)
-        if target == "grounding":
+        if "grounding" in targets_ordered:
+            feedback = " ".join(
+                issue.description.strip()
+                for issue in selected_issues
+                if issue.kind == "visual"
+            )
             revised_beats = []
             for beat in storyboard.beats:
                 if beat.id not in affected:
                     continue
-                if feedback:
-                    beat = beat.model_copy(
+                revised_beats.append(
+                    beat.model_copy(
                         update={
                             "visual_intent": (
                                 f"{beat.visual_intent} Reviewer feedback: {feedback}"
                             )
                         }
                     )
-                revised_beats.append(beat)
+                )
             revised_storyboard = storyboard.model_copy(
                 update={
                     "beats": revised_beats,
@@ -947,7 +982,12 @@ class DirectorWorkflow:
                 revised_narration.model_dump_json(indent=2) + "\n",
                 encoding="utf-8",
             )
-        elif target == "narration":
+        if "narration" in targets_ordered:
+            feedback = " ".join(
+                issue.description.strip()
+                for issue in selected_issues
+                if issue.kind == "narration"
+            )
             feedback_storyboard = storyboard.model_copy(
                 update={
                     "narrative_angle": (
@@ -963,8 +1003,10 @@ class DirectorWorkflow:
             json.dumps(
                 {
                     "revision": count,
-                    "revision_target": target,
-                    "issue_kind": selected_kind,
+                    "revision_target": targets_ordered[0],
+                    "revision_targets": targets_ordered,
+                    "issue_kind": selected_kinds[0],
+                    "issue_kinds": selected_kinds,
                     "previous_review_summary": report.summary,
                     "issues": [
                         issue.model_dump(mode="json") for issue in report.issues
@@ -978,18 +1020,16 @@ class DirectorWorkflow:
             encoding="utf-8",
         )
         statuses = dict(state.get("statuses", {}))
-        pending = {"editor", "render", "review"}
-        if target == "grounding":
-            pending.add("grounding")
-        elif target == "narration":
-            pending.add("narration")
+        pending = {"editor", "render", "review", *targets_ordered}
         for stage in pending:
             statuses[stage] = "pending"
         return {
             "revision_count": count,
             "revision_dir": str(revision_dir),
             "revision_beats": affected,
-            "revision_target": target,
+            "revision_target": targets_ordered[0],
+            "revision_targets": targets_ordered,
+            "revision_kinds": selected_kinds,
             "run_attempt": int(state.get("run_attempt", 1)) + 1,
             "statuses": statuses,
             "current_stage": "revision",
@@ -1062,6 +1102,11 @@ class DirectorWorkflow:
             "artifacts": artifacts,
             "statuses": statuses,
             "task_results": task_results,
+            "revision_targets": list(state.get("revision_targets") or []),
+            "revision_kinds": list(state.get("revision_kinds") or []),
+            "revision_target": state.get("revision_target"),
+            "revision_dir": state.get("revision_dir"),
+            "revision_beats": list(state.get("revision_beats") or []),
             "current_stage": stage,
             "error": None if result.status == "completed" else result.summary,
         }

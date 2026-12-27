@@ -525,3 +525,90 @@ def test_timing_issue_routes_revision_to_editor_without_regrounding(
     assert (revision_dir / "timeline.json").is_file()
     assert not (revision_dir / "grounding.json").exists()
     assert (artifacts / "final.mp4").read_bytes() == b"render-2"
+
+
+class MixedRevisionDirector(RevisionDirector):
+    def __init__(self, root: Path, source: Path, tmp_path: Path) -> None:
+        super().__init__(root, source, tmp_path)
+        self._narrations = 0
+
+    async def _finish(self, stage, task, artifacts_dir: Path) -> TaskResult:
+        result = await super()._finish(stage, task, artifacts_dir)
+        if stage == "review" and self.review_calls == 1:
+            pass
+        return result
+
+
+def test_mixed_visual_narration_and_timing_issues_run_one_combined_revision(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"source")
+    director = RevisionDirector(tmp_path / "coordination", video, tmp_path)
+    artifacts = tmp_path / "artifacts"
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=artifacts,
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+        max_revisions=1,
+    )
+    # Inject a mixed report into the first Review call while retaining the
+    # existing fake's successful second review.
+    original_finish = director._finish
+
+    async def mixed_finish(stage, task, artifacts_dir: Path) -> TaskResult:
+        result = await original_finish(stage, task, artifacts_dir)
+        if stage == "review" and director.review_calls == 1:
+            report = ReviewReport(
+                passed=False,
+                summary="Several issues across the edit.",
+                issues=[
+                    ReviewIssue(
+                        timestamp_s=1.0,
+                        kind="visual",
+                        description="Opening shot should be tighter.",
+                    ),
+                    ReviewIssue(
+                        timestamp_s=1.0,
+                        kind="narration",
+                        description="The first word is clipped.",
+                    ),
+                    ReviewIssue(
+                        timestamp_s=1.0,
+                        kind="timing",
+                        description="The pacing lingers on the opening.",
+                    ),
+                ],
+            )
+            (artifacts_dir / "review.json").write_text(
+                report.model_dump_json(), encoding="utf-8"
+            )
+        return result
+
+    director._finish = mixed_finish
+    state = asyncio.run(
+        workflow.run(
+            project_id="mixed-revision-test",
+            video_path=video,
+            brief="Tell the two-beat story",
+            target_duration_s=8,
+        )
+    )
+
+    assert state["review_passed"] is True
+    assert state["revision_count"] == 1
+    assert state["revision_kinds"] == ["visual", "narration", "timing"]
+    assert state["revision_targets"] == ["grounding", "narration", "editor"]
+    assert director.calls.count("grounding") == 2
+    assert director.calls.count("narration") == 2
+    assert director.calls.count("editor") == 2
+    assert director.calls.count("render") == 2
+    assert director.calls.count("review") == 2
+    revision_dir = artifacts / "revisions" / "01"
+    assert (revision_dir / "grounding.json").is_file()
+    assert (revision_dir / "narration.json").is_file()
+    assert (revision_dir / "timeline.json").is_file()
+    assert "revision_targets" in (revision_dir / "revision.json").read_text(
+        encoding="utf-8"
+    )
+    assert (artifacts / "final.mp4").read_bytes() == b"render-2"

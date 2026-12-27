@@ -37,6 +37,12 @@ class RenderAgent:
         artifacts_dir: Path | None = None,
         width: int = 1920,
         height: int = 1080,
+        subtitle_font_size: int = 22,
+        subtitle_margin_v: int = 55,
+        subtitle_outline: float = 2.0,
+        subtitle_shadow: float = 0.0,
+        subtitle_color: str = "#FFFFFF",
+        subtitle_alignment: int = 2,
     ) -> None:
         if width <= 0 or height <= 0:
             raise ValueError("Render dimensions must be positive")
@@ -44,6 +50,12 @@ class RenderAgent:
         self.artifacts_dir = artifacts_dir
         self.width = width
         self.height = height
+        self.subtitle_font_size = subtitle_font_size
+        self.subtitle_margin_v = subtitle_margin_v
+        self.subtitle_outline = subtitle_outline
+        self.subtitle_shadow = subtitle_shadow
+        self.subtitle_color = subtitle_color
+        self.subtitle_alignment = subtitle_alignment
 
     async def run(self, plan: RenderPlan) -> Path:
         plan = RenderPlan.model_validate(plan)
@@ -85,7 +97,17 @@ class RenderAgent:
                 staging_output,
             )
             self._write_subtitles(plan, staging_subtitles)
-            plan = plan.model_copy(update={"subtitle_path": staging_subtitles})
+            plan = plan.model_copy(
+                update={
+                    "subtitle_path": staging_subtitles,
+                    "subtitle_font_size": self.subtitle_font_size,
+                    "subtitle_margin_v": self.subtitle_margin_v,
+                    "subtitle_outline": self.subtitle_outline,
+                    "subtitle_shadow": self.subtitle_shadow,
+                    "subtitle_color": self.subtitle_color,
+                    "subtitle_alignment": self.subtitle_alignment,
+                }
+            )
             rendered_path = await self.run(plan)
             if rendered_path != staging_output:
                 raise ValueError("Render engine returned an unexpected output path")

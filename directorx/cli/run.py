@@ -6,6 +6,7 @@ from pathlib import Path
 
 from directorx.bootstrap import create_director
 from directorx.config import AppConfig
+from directorx.delivery import render_project_report
 from directorx.media import MediaLibrary
 from directorx.workflow import DirectorWorkflow
 
@@ -55,6 +56,11 @@ async def _run(args: argparse.Namespace) -> None:
     print(f"CURRENT_STAGE={state.get('current_stage', '')}")
     print(f"STATUSES={state.get('statuses', {})}")
     print(f"FINAL_VIDEO={state.get('artifacts', {}).get('rendered-video', '')}")
+    if getattr(args, "project_report", False) and (
+        state.get("review_passed") or state.get("artifacts", {}).get("review")
+    ):
+        report_path, _issues = render_project_report(project_artifacts_dir)
+        print(f"PROJECT_REPORT={report_path}")
     if state.get("error"):
         raise SystemExit(state["error"])
 
@@ -102,6 +108,11 @@ def parser() -> argparse.ArgumentParser:
         "--checkpoint",
         type=Path,
         help="Checkpoint path (default: <artifacts_dir>/directorx-checkpoints.sqlite3)",
+    )
+    value.add_argument(
+        "--project-report",
+        action="store_true",
+        help="Write project-report.md after a run that has review output",
     )
     value.add_argument(
         "--max-revisions",

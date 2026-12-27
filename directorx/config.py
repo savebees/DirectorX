@@ -137,6 +137,12 @@ class RenderConfig(BaseModel):
         default_factory=lambda: list(SUBTITLE_FONT_FALLBACKS),
         min_length=1,
     )
+    subtitle_font_size: int | None = Field(default=None, gt=0, le=96)
+    subtitle_margin_v: int | None = Field(default=None, ge=0, le=400)
+    subtitle_outline: float | None = Field(default=None, ge=0, le=10)
+    subtitle_shadow: float | None = Field(default=None, ge=0, le=10)
+    subtitle_color: str | None = None
+    subtitle_alignment: int = Field(default=2, ge=1, le=12)
 
     @property
     def dimensions(self) -> tuple[int, int]:

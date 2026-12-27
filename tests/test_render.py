@@ -428,3 +428,51 @@ def test_ffmpeg_renderer_uses_the_configured_subtitle_font(tmp_path: Path) -> No
 def test_ffmpeg_renderer_rejects_a_font_family_with_filter_separators() -> None:
     with pytest.raises(ValueError, match="subtitle_font"):
         FFmpegRenderer(subtitle_font="Noto Sans CJK SC,FontSize=99")
+
+
+def test_subtitle_style_is_orientation_aware_and_configurable(tmp_path: Path) -> None:
+    task, *_ = _inputs(tmp_path)
+    grounding = GroundingManifest.model_validate_json(
+        task.input_artifacts[0].path.read_text()
+    )
+    narration = NarrationManifest.model_validate_json(
+        task.input_artifacts[1].path.read_text()
+    )
+    sound = SoundPlan.model_validate_json(task.input_artifacts[2].path.read_text())
+    plan = RenderAgent._build_plan(grounding, narration, sound, tmp_path / "final.mp4")
+    plan = plan.model_copy(update={"subtitle_path": tmp_path / "subtitles.srt"})
+
+    landscape = " ".join(FFmpegRenderer(width=1920, height=1080).command(plan))
+    portrait = " ".join(FFmpegRenderer(width=1080, height=1920).command(plan))
+    custom = " ".join(
+        FFmpegRenderer(
+            subtitle_font_size=30,
+            subtitle_margin_v=80,
+            subtitle_outline=3,
+            subtitle_shadow=1,
+            subtitle_color="#FFCC00",
+            subtitle_alignment=2,
+        ).command(plan)
+    )
+
+    assert "FontSize=22" in landscape and "MarginV=55" in landscape
+    assert "FontSize=28" in portrait and "MarginV=100" in portrait
+    assert "PrimaryColour=&H00FFCC00" in custom
+    assert "FontSize=30" in custom and "Outline=3" in custom and "Shadow=1" in custom
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"subtitle_font_size": 0}, "subtitle_font_size"),
+        ({"subtitle_margin_v": -1}, "subtitle_margin_v"),
+        ({"subtitle_outline": -1}, "outline"),
+        ({"subtitle_shadow": -1}, "shadow"),
+        ({"subtitle_alignment": 13}, "subtitle_alignment"),
+        ({"subtitle_color": "white"}, "subtitle_color"),
+        ({"subtitle_color": "#GGGGGG"}, "subtitle_color"),
+    ],
+)
+def test_subtitle_style_rejects_invalid_values(kwargs: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        FFmpegRenderer(**kwargs)

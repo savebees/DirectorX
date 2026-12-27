@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import os
 import subprocess
@@ -10,6 +11,47 @@ from typing import Any
 
 from directorx.core.models import MusicIndex, MusicIndexEntry, TimeRange
 from directorx.core.ports import AudioTextEmbeddingProvider, MusicLibrary
+
+
+def music_library_fingerprint(tracks: list) -> str:
+    """Hash paths and file bytes for stable music-index freshness checks."""
+    digest = hashlib.sha256()
+    for track in sorted(tracks, key=lambda item: str(item.path)):
+        digest.update(str(Path(track.path).resolve()).encode("utf-8"))
+        digest.update(b"\0")
+        path = Path(track.path)
+        if path.is_file():
+            file_digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    file_digest.update(chunk)
+            digest.update(file_digest.digest())
+        else:
+            digest.update(b"missing")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def music_index_freshness(
+    index: MusicIndex,
+    tracks: list,
+    *,
+    model_name: str,
+) -> list[str]:
+    """Return human-readable reasons an existing music index is stale."""
+    reasons: list[str] = []
+    current_paths = sorted(str(Path(track.path).resolve()) for track in tracks)
+    indexed_paths = sorted(str(entry.track.path.resolve()) for entry in index.entries)
+    if current_paths != indexed_paths:
+        reasons.append("music files were added, removed, or renamed")
+    if index.model_name != model_name:
+        reasons.append("embedding model changed")
+    if (
+        index.library_fingerprint is not None
+        and index.library_fingerprint != music_library_fingerprint(tracks)
+    ):
+        reasons.append("music file content changed")
+    return reasons
 
 
 class LocalMusicIndexBuilder:
@@ -63,10 +105,13 @@ class LocalMusicIndexBuilder:
                 )
             )
         assert dimension is not None
+        library_fingerprint = await asyncio.to_thread(music_library_fingerprint, tracks)
         return MusicIndex(
             model_name=self.model_name,
             embedding_dimension=dimension,
             entries=entries,
+            library_fingerprint=library_fingerprint,
+            library_file_count=len(tracks),
         )
 
     def analysis_windows(self, duration_s: float) -> list[TimeRange]:
@@ -112,12 +157,13 @@ class LocalMusicIndexBuilder:
             raise ValueError(f"{label} returned a zero embedding")
         return [value / norm for value in embedding]
 
-    async def build_and_persist(self, destination: Path) -> Path:
-        index = await self.build()
-        return self.persist(index, destination)
+    async def build_and_persist(
+        self, destination: Path, *, force: bool = False
+    ) -> Path:
+        return self.persist(await self.build(), destination, force=force)
 
     @staticmethod
-    def persist(index: MusicIndex, destination: Path) -> Path:
+    def persist(index: MusicIndex, destination: Path, *, force: bool = False) -> Path:
         destination.mkdir(parents=True, exist_ok=True)
         path = destination / "music-index.json"
         temporary: Path | None = None
@@ -131,7 +177,7 @@ class LocalMusicIndexBuilder:
                 stream.write(index.model_dump_json(indent=2) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            if path.exists():
+            if path.exists() and not force:
                 raise FileExistsError(path)
             os.replace(temporary, path)
             temporary = None
