@@ -93,7 +93,7 @@ Organize videos, audio, and images in one FTS5 catalog at `media/.directorx/medi
 
 ## Media workbench
 
-A local browser workspace, built into DirectorX without a frontend build step or additional dependencies. It opens the same catalog and collections as the media CLI.
+A local browser workspace, built into DirectorX without a frontend build step or additional dependencies. It opens the same catalog and collections as the media CLI. The shell uses a charcoal palette with copper actions, serif editorial headings and restrained system typography around the footage itself.
 
 ```bash
 .venv/bin/python -m directorx.cli.workbench --config config.toml
@@ -101,7 +101,7 @@ A local browser workspace, built into DirectorX without a frontend build step or
 
 - **Browse first.** Register a folder path in place; cataloged videos, audio and images are paged from SQLite. No API key is needed to browse.
 - **Index deliberately.** Queue missing clips, an explicit selection, or retry failures. The background worker reads file metadata and available sidecars, subtitles and scene notes locally. It does not run vision-model captioning or speech recognition yet. Pause or resume the queue from AI understanding.
-- **Search and verify.** Search titles, tags, notes, transcripts and labels, with evidence shown on each hit. This is lexical search, not semantic embedding search. Open a clip to preview it, add or remove tags and notes, and record a **human observation** for what indexing missed. Saved edits and observations live beside the catalog and survive a refresh.
+- **Search and verify.** Search titles, tags, notes, transcripts and labels, with evidence shown on each hit. This is lexical search, not semantic embedding search. Open a clip to preview it or download the original, add or remove tags and notes, and record a **human observation** for what indexing missed. Saved edits and observations live beside the catalog and survive a refresh. Dialog and detail sheets close with Escape and return keyboard focus to where you opened them.
 - **Collect.** Select clips, save reusable selections, and assign them to project bins with briefs and target durations. The project bin is a collection for handoff; director rendering still uses the CLI (the project modal provides an example command).
 - **Large libraries.** Catalog pages, folder and tag lists come from SQLite rather than walking the source drive. Media previews use range requests; thumbnails are generated lazily for videos. Offline clips stay in the catalog but cannot be previewed or added as usable project footage.
 - **Local by default.** The server binds to `127.0.0.1`, serves only cataloged media or static assets, and does not expose arbitrary folder browsing. `--library` overrides the configured media directory; `--port`, `--no-browser` and `--host 127.0.0.1` adjust startup. Stop with Ctrl+C.

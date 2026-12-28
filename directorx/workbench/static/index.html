@@ -26,6 +26,8 @@
     <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="sliders" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
     <symbol id="warn" viewBox="0 0 24 24"><path d="m12 3 10 17H2L12 3Z"/><path d="M12 9v5m0 3v.1"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 4v12m-5-5 5 5 5-5M4 19h16"/></symbol>
   </defs></svg>
   <header class="topbar">
     <a class="brand" href="/" aria-label="DirectorX home">
@@ -34,18 +36,18 @@
     </a>
     <span class="brand-divider"></span>
     <span class="workspace-name">Media workspace</span>
-    <button class="icon-button mobile-menu-button" id="mobileMenuButton" aria-label="Open workspace navigation" aria-expanded="false" data-action="toggle-mobile-nav"><svg><use href="#layers"/></svg></button>
+    <button class="icon-button mobile-menu-button" id="mobileMenuButton" type="button" aria-label="Open workspace navigation" aria-expanded="false" data-action="toggle-mobile-nav"><svg><use href="#chevron"/></svg></button>
     <div class="topbar-spacer"></div>
-    <button class="library-pill" id="libraryPill" title="Active media library"><span class="dot"></span><span id="libraryName">Local library</span><span class="chevron">⌄</span></button>
+    <span class="library-pill" id="libraryPill" title="Active media library"><span class="dot"></span><span id="libraryName">Local library</span></span>
     <button class="button secondary" id="importPathButton" data-action="import-path"><svg><use href="#folder"/></svg><span>Reference folder</span></button>
     <button class="button primary" id="newProjectButton" data-action="new-project"><svg><use href="#plus"/></svg><span>New project</span></button>
   </header>
   <div class="layout">
     <aside class="sidebar" aria-label="Library navigation">
       <div class="side-label">LIBRARY</div>
-      <nav id="mainNav">
-        <button class="nav-item active" data-view="library"><svg><use href="#film"/></svg><span>All media</span><span class="nav-count" data-count="all">—</span></button>
-        <button class="nav-item" data-view="search"><svg><use href="#search"/></svg><span>Smart search</span><span class="ai-dot"></span></button>
+      <nav id="mainNav" aria-label="Workspace views">
+        <button class="nav-item active" data-view="library"><svg><use href="#film"/></svg><span>All media</span><span class="nav-count" id="mediaCount">—</span></button>
+        <button class="nav-item" data-view="search"><svg><use href="#search"/></svg><span>Search</span></button>
         <button class="nav-item" data-view="projects"><svg><use href="#layers"/></svg><span>Projects</span><span class="nav-count" id="projectCount"></span></button>
         <button class="nav-item" data-view="selections"><svg><use href="#spark"/></svg><span>Selections</span><span class="nav-count" id="selectionCount"></span></button>
       </nav>
@@ -54,7 +56,7 @@
       <div class="side-label side-tags-title">TAGS</div>
       <div id="tagList" class="tag-list"></div>
       <div class="sidebar-footer">
-        <button class="ai-card" id="aiCard">
+        <button class="ai-card" id="aiCard" type="button" aria-label="Open AI understanding and indexing queue">
           <div class="ai-card-top"><span class="ai-icon"><svg><use href="#spark"/></svg></span><span>AI understanding</span><span class="badge" id="aiBadge">—</span></div>
           <div class="progress-track"><div class="progress-fill" id="aiProgress"></div></div>
           <div class="ai-caption" id="aiCaption">Local context is kept private</div>
