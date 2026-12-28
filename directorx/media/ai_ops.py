@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .metadata import _normalise_tags, _sidecar_annotations, _split_terms
+from .metadata import _dedupe, _normalise_tags, _sidecar_annotations, _split_terms
 from .models import MediaAsset, MediaImportError
 
 
@@ -240,12 +240,11 @@ class MediaAIOperations:
         if kind == "label":
             self.edit(asset_id, add_tags=[cleaned])
         elif kind == "description":
-            self.edit(
-                asset_id, notes=[f"Human observation: {cleaned}"], add_notes=[cleaned]
-            )
+            self.edit(asset_id, add_notes=[f"Human observation: {cleaned}"])
         elif kind == "scene":
             self.add_note_terms(asset_id, _split_terms(cleaned))
             self.edit(asset_id, add_notes=[f"Human scene: {cleaned}"])
+        self._reindex_fts(asset_id)
         return {"id": row_id, "kind": kind, "value": cleaned}
 
     def delete_human_observation(self, asset_id: str, observation_id: int) -> None:
@@ -258,17 +257,83 @@ class MediaAIOperations:
             if row is None:
                 raise KeyError(f"Unknown observation {observation_id}")
             db.execute("DELETE FROM human_observations WHERE id=?", (observation_id,))
-        # Keep imported/edited tags conservative: only remove generated value if
-        # another observation or manually existing tag still references it.
+        # Only derived annotations are removed. Do not replace the entire note
+        # or tag collection: the user may have edited it since the observation
+        # was created. Lookalike text from someone else is left unmodified.
+        asset = self.get(asset_id)
+        remaining = self._ai_observations(asset_id)
         if row["kind"] == "label":
-            asset = self.get(asset_id)
-            remaining = self._ai_observations(asset_id)
             if row["value"] in asset.tags and not any(
                 item["kind"] == "label"
                 and item["value"].casefold() == row["value"].casefold()
                 for item in remaining
             ):
                 self.edit(asset_id, remove_tags=[row["value"]])
+        elif row["kind"] in {"description", "scene"}:
+            prefix = (
+                "Human observation: "
+                if row["kind"] == "description"
+                else "Human scene: "
+            )
+            marker = prefix + row["value"]
+            # _edit protects structured notes while ordinary note text is
+            # independent. A plain note with the same words must survive.
+            if marker in asset.notes:
+                self.edit(asset_id, notes=[n for n in asset.notes if n != marker])
+            if row["kind"] == "scene":
+                self._remove_orphan_note_terms(asset_id, _split_terms(row["value"]))
+        self._reindex_fts(asset_id)
+
+    def _remove_orphan_note_terms(self, asset_id: str, candidates: list[str]) -> None:
+        """Drop only terms no remaining description, note or transcript needs."""
+        asset = self.get(asset_id)
+        path = self._collection_dir(asset_id) / "note-terms.json"
+        if not path.is_file() or not candidates:
+            return
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(current, list):
+            return
+        remaining_notes = [
+            note
+            for note in asset.notes
+            if not note.startswith(("Human observation: ", "Human scene: "))
+        ]
+        remaining_observations = [
+            item["value"].casefold() for item in self._ai_observations(asset_id)
+        ]
+        transcript = self._transcript_text(asset_id).casefold()
+        keep: list[str] = []
+        for term in current:
+            key = str(term).casefold()
+            if key not in candidates:
+                keep.append(term)
+                continue
+            if key in " ".join(remaining_notes).casefold():
+                keep.append(term)
+                continue
+            if any(key in value for value in remaining_observations):
+                keep.append(term)
+                continue
+            if key in transcript:
+                keep.append(term)
+                continue
+            # Scene notes contributed their parsed metadata tokens, which are
+            # intentionally broader than whitespace-delimited `_split_terms`.
+            # Those tokens are removed unless a remaining text source needs them.
+            if any(
+                key in str(scene).casefold()
+                for scene in self._read_collection(asset_id).scenes
+            ):
+                keep.append(term)
+        path.write_text(
+            json.dumps(_dedupe([str(x) for x in keep]), ensure_ascii=False, indent=2)
+            + "\n",
+            encoding="utf-8",
+        )
+        self._reindex_fts(asset_id)
 
     def asset_thumbnail_path(self, asset_id: str) -> Path:
         asset = self.get(asset_id)

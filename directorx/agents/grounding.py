@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import tempfile
@@ -473,6 +474,35 @@ class GroundingAgent:
         if not search_path.is_file():
             raise FileNotFoundError(search_path)
         index = VideoIndex.model_validate_json(index_path.read_text(encoding="utf-8"))
+        policy_refs = [a for a in task.input_artifacts if a.name == "source-policy"]
+        if len(policy_refs) > 1:
+            raise ValueError("Grounding task must declare at most one source policy")
+        if policy_refs:
+            policy_payload = json.loads(policy_refs[0].path.read_text(encoding="utf-8"))
+            allowed = policy_payload.get("allowed_source_videos", [])
+            if (
+                not isinstance(allowed, list)
+                or not allowed
+                or any(not isinstance(x, str) for x in allowed)
+            ):
+                raise ValueError(
+                    "Source policy must list one or more allowed source videos"
+                )
+            allowed_paths = {Path(x).expanduser().resolve() for x in allowed}
+            index = index.model_copy(
+                update={
+                    "scenes": [
+                        scene
+                        for scene in index.scenes
+                        if (scene.source_video or index.video_path)
+                        .expanduser()
+                        .resolve()
+                        in allowed_paths
+                    ]
+                }
+            )
+            if not index.scenes:
+                raise ValueError("Source policy excluded every indexed scene")
         index.search_db_path = search_path
         summary = StorySummary.model_validate_json(
             summary_path.read_text(encoding="utf-8")

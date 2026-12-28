@@ -67,6 +67,7 @@ class WorkflowState(TypedDict, total=False):
     revision_target: Annotated[str | None, _last_value]
     revision_targets: Annotated[list[str], _last_value]
     revision_kinds: Annotated[list[str], _last_value]
+    allowed_source_videos: list[str]
 
 
 _STAGE_ARTIFACTS: dict[str, tuple[str, ...]] = {
@@ -184,6 +185,7 @@ class DirectorWorkflow:
         music_index_path: Path | None = None,
         music_track: str | None = None,
         resume: bool = False,
+        allowed_source_videos: Sequence[Path] | None = None,
     ) -> WorkflowState:
         if (
             not project_id.strip()
@@ -193,6 +195,11 @@ class DirectorWorkflow:
             raise ValueError("project_id must be a non-empty directory-safe identifier")
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         config = {"configurable": {"thread_id": project_id}}
+        pinned_sources = (
+            [str(path) for path in self._normalize_video_paths(allowed_source_videos)]
+            if allowed_source_videos is not None
+            else None
+        )
         if self.checkpoint_path is None:
             if resume:
                 raise ValueError("Resume requires a checkpoint path")
@@ -206,6 +213,12 @@ class DirectorWorkflow:
             )
             self._ensure_project_memory(project_id, inputs[1], inputs[2])
             initial = self._initial_state(project_id, *inputs)
+            if pinned_sources:
+                if not set(initial["video_paths"]).issubset(pinned_sources):
+                    raise ValueError(
+                        "Pinned source videos must include every run source"
+                    )
+                initial["allowed_source_videos"] = pinned_sources
             state = await self.build_graph().ainvoke(initial, config=config)
             return self._normalize_state(state)
 
@@ -237,8 +250,18 @@ class DirectorWorkflow:
                     music_index_path,
                     music_track,
                 )
+                previous_policy = list(
+                    previous_values.get("allowed_source_videos") or []
+                )
+                if pinned_sources is not None and pinned_sources != previous_policy:
+                    raise ValueError(
+                        "Resume requires the original allowed source videos"
+                    )
+                pinned_sources = pinned_sources or previous_policy or None
                 self._ensure_project_memory(project_id, inputs[1], inputs[2])
                 initial = self._initial_state(project_id, *inputs)
+                if pinned_sources:
+                    initial["allowed_source_videos"] = pinned_sources
                 initial["statuses"] = dict(previous_values.get("statuses", {}))
                 initial["artifacts"] = dict(
                     previous_values.get("artifacts", initial["artifacts"])
@@ -282,6 +305,12 @@ class DirectorWorkflow:
             )
             self._ensure_project_memory(project_id, inputs[1], inputs[2])
             initial = self._initial_state(project_id, *inputs)
+            if pinned_sources:
+                if not set(initial["video_paths"]).issubset(pinned_sources):
+                    raise ValueError(
+                        "Pinned source videos must include every run source"
+                    )
+                initial["allowed_source_videos"] = pinned_sources
             state = await graph.ainvoke(initial, config=config)
             return self._normalize_state(state)
 
@@ -438,6 +467,12 @@ class DirectorWorkflow:
             video_paths,
             self.artifacts_dir,
         )
+        if result.status == "completed" and state.get("allowed_source_videos"):
+            (self.artifacts_dir / "source-policy.json").write_text(
+                json.dumps({"allowed_source_videos": state["allowed_source_videos"]})
+                + "\n",
+                encoding="utf-8",
+            )
         return self._record(state, "footage", result)
 
     async def _screenwriter(self, state: WorkflowState) -> WorkflowState:
@@ -526,6 +561,7 @@ class DirectorWorkflow:
                         name="narration-manifest",
                         path=revision_path / "narration.json",
                     ),
+                    *self._source_policy_ref(state),
                 ],
                 "A merged grounding manifest with replacement clips for flagged beats.",
             )
@@ -547,6 +583,7 @@ class DirectorWorkflow:
                 self._ref(state, "scene-search-database"),
                 self._ref(state, "story-summary"),
                 self._ref(state, "storyboard"),
+                *self._source_policy_ref(state),
             ],
             "A grounding manifest with visually verified source clips.",
         )
@@ -1135,6 +1172,16 @@ class DirectorWorkflow:
                 "Return a validated artifact or a clear blocked result"
             ],
         )
+
+    def _source_policy_ref(self, state: WorkflowState) -> list[ArtifactRef]:
+        if not state.get("allowed_source_videos"):
+            return []
+        path = self.artifacts_dir / "source-policy.json"
+        if not path.is_file():
+            raise FileNotFoundError(
+                "Project source policy was not produced by footage indexing"
+            )
+        return [ArtifactRef(name="source-policy", path=path)]
 
     @staticmethod
     def _ref(state: WorkflowState, name: str) -> ArtifactRef:

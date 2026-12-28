@@ -528,3 +528,108 @@ def test_workflow_resume_rejects_changed_music_track_before_completion(
                 resume=True,
             )
         )
+
+
+def test_pinned_source_policy_is_recorded_and_passed_only_to_grounding(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "allowed.mp4"
+    alternate = tmp_path / "alternate.mp4"
+    video.write_bytes(b"video")
+    alternate.write_bytes(b"video")
+    director = FakeDirector(tmp_path / "coordination")
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoints.sqlite3",
+    )
+    state = asyncio.run(
+        workflow.run(
+            project_id="pinned",
+            video_path=[video],
+            brief="Stay in the allowed clip",
+            allowed_source_videos=[video, alternate],
+        )
+    )
+    assert state["review_passed"]
+    assert state["allowed_source_videos"] == [
+        str(video.resolve()),
+        str(alternate.resolve()),
+    ]
+    assert "source-policy" in director.task_inputs["grounding"]
+    assert "source-policy" not in director.task_inputs["footage"]
+    policy = json.loads(
+        (tmp_path / "artifacts" / "source-policy.json").read_text(encoding="utf-8")
+    )
+    assert policy["allowed_source_videos"] == state["allowed_source_videos"]
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"video")
+    separate = DirectorWorkflow(
+        FakeDirector(tmp_path / "coordination-outside"),
+        artifacts_dir=tmp_path / "other-artifacts",
+        checkpoint_path=tmp_path / "other-checkpoint.sqlite3",
+    )
+    with pytest.raises(
+        ValueError, match="Pinned source videos must include every run source"
+    ):
+        asyncio.run(
+            separate.run(
+                project_id="other-pinned",
+                video_path=[outside],
+                brief="Not in policy",
+                allowed_source_videos=[video],
+            )
+        )
+
+
+def test_resume_preserves_pinned_sources_and_rejects_changed_policy(
+    tmp_path: Path,
+) -> None:
+    source, alternate, outsider = (
+        tmp_path / name for name in ("source.mp4", "alternate.mp4", "outsider.mp4")
+    )
+    for path in (source, alternate, outsider):
+        path.write_bytes(b"video")
+    director = FakeDirector(tmp_path / "coordination", blocked_stage="grounding")
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoint.sqlite3",
+    )
+    first = asyncio.run(
+        workflow.run(
+            project_id="pin-resume",
+            video_path=source,
+            brief="Keep the pair",
+            allowed_source_videos=[source, alternate],
+        )
+    )
+    assert first["statuses"]["grounding"] == "blocked"
+    director.blocked_stage = None
+    resumed = asyncio.run(workflow.run(project_id="pin-resume", resume=True))
+    assert resumed["review_passed"]
+    assert resumed["allowed_source_videos"] == first["allowed_source_videos"]
+    assert "source-policy" in director.task_inputs["grounding"]
+    director.blocked_stage = "grounding"
+    alternate_check = DirectorWorkflow(
+        FakeDirector(tmp_path / "coordination-alt", blocked_stage="grounding"),
+        artifacts_dir=tmp_path / "check-alt",
+        checkpoint_path=tmp_path / "checkpoints-alt.sqlite3",
+    )
+    pending = asyncio.run(
+        alternate_check.run(
+            project_id="pin-check",
+            video_path=source,
+            brief="Keep the pair",
+            allowed_source_videos=[source, alternate],
+        )
+    )
+    assert pending["statuses"]["grounding"] == "blocked"
+    with pytest.raises(ValueError, match="original allowed source videos"):
+        asyncio.run(
+            alternate_check.run(
+                project_id="pin-check",
+                resume=True,
+                allowed_source_videos=[source, alternate, outsider],
+            )
+        )

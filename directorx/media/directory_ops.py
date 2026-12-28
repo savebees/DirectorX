@@ -303,6 +303,7 @@ class MediaDirectoryOperations:
             if row is None:
                 return
             connection.execute("DELETE FROM assets_fts WHERE id = ?", (asset_id,))
+            collection = self._read_collection(asset_id)
             connection.execute(
                 "INSERT INTO assets_fts VALUES (?, ?, ?, ?, ?, ?)",
                 (
@@ -311,7 +312,7 @@ class MediaDirectoryOperations:
                     " ".join(json.loads(row["tags_json"] or "[]")),
                     " ".join(json.loads(row["notes_json"] or "[]")),
                     self._transcript_text(asset_id),
-                    self._extra_text(asset_id),
+                    " ".join((*collection.note_terms, self._extra_text(asset_id))),
                 ),
             )
 

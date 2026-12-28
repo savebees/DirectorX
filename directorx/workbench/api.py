@@ -13,6 +13,9 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from directorx.media import MediaAsset, MediaImportError, MediaLibrary
+from directorx.media.catalog_search import search_catalog
+from directorx.workbench.archive import export_archive, plan_restore, restore_archive
+from directorx.workbench.tasks import ProjectTasks
 
 
 @dataclass
@@ -66,6 +69,9 @@ class MediaWorkbench:
         self._processed_since_start = 0
         self._folder_cache: list[dict[str, Any]] | None = None
         self._tag_cache: dict[str, int] | None = None
+        self.state_directory = self.library.root / ".directorx" / "workbench"
+        self.state_directory.mkdir(parents=True, exist_ok=True)
+        self.tasks = ProjectTasks(self)
         self.state.initialized.set()
         if background:
             self._start_worker()
@@ -268,6 +274,11 @@ class MediaWorkbench:
                 if (self.library._collection_dir(asset.id) / "transcript.txt").is_file()
                 else ""
             ),
+            "editable_notes": [
+                note
+                for note in asset.notes
+                if not note.startswith(("Human observation: ", "Human scene: "))
+            ],
             "transcript_terms": collection.transcript_terms,
             "note_terms": collection.note_terms,
             "human_observations": self.library._ai_observations(asset.id),
@@ -325,11 +336,28 @@ class MediaWorkbench:
         ):
             raise ValueError("title must be 1–200 characters")
         with self._mutation_lock:
+            # Human observations have their own delete controls. Saving the
+            # ordinary note textarea must never erase those structured records
+            # or their derived notes.
+            notes = payload.get("notes") if "notes" in payload else None
+            if notes is not None:
+                owned = self.library._ai_observations(asset.id)
+                generated = [
+                    (
+                        "Human observation: "
+                        if item["kind"] == "description"
+                        else "Human scene: "
+                    )
+                    + item["value"]
+                    for item in owned
+                    if item["kind"] in {"description", "scene"}
+                ]
+                notes = [*notes, *[note for note in asset.notes if note in generated]]
             edited = self.library.edit(
                 asset.id,
                 title=title,
                 tags=payload.get("tags") if "tags" in payload else None,
-                notes=payload.get("notes") if "notes" in payload else None,
+                notes=notes,
             )
         self._tag_cache = None
         return self.asset_detail(edited.id)
@@ -386,69 +414,43 @@ class MediaWorkbench:
         tag: str | None = None,
         status: str | None = None,
         limit: int = 48,
+        page: int = 1,
     ) -> dict[str, Any]:
         query = query.strip()
         if not query:
             return {
                 "query": query,
                 "hits": [],
-                "notes": ["Enter what you want to see, hear, or know about a clip."],
+                "total": 0,
+                "page": 1,
+                "pages": 0,
+                "has_more": False,
+                "notes": ["Enter a tag, caption phrase, note or transcript quote."],
             }
         if len(query) > 300:
             raise ValueError("Search query must be at most 300 characters")
-        limit = max(1, min(80, limit))
+        limit = max(1, min(80, int(limit)))
+        page = int(page)
+        if page < 1:
+            raise ValueError("Search page must be positive")
         with self._query_lock:
-            hits = self.library.search(
-                query, kind=kind, tag=tag, status=status, limit=limit
+            result = search_catalog(
+                self.library,
+                query,
+                kind=kind,
+                tag=tag,
+                status=status,
+                limit=limit,
+                page=page,
             )
-            # Human scene labels live in observations + note terms; library.search
-            # includes note terms, but be explicit for exact scene phrases.
-            seen = {hit.asset.id for hit in hits}
-            for asset in self.library.list_assets(
-                kind=kind, tag=tag, status=status, refresh=False
-            ):
-                if asset.id in seen:
-                    continue
-                observations = self.library._ai_observations(asset.id)
-                note_terms = self.library._read_collection(asset.id).note_terms
-                matches = [
-                    x
-                    for x in observations
-                    if any(
-                        token in x["value"].casefold()
-                        for token in query.casefold().split()
-                    )
-                ]
-                note_matches = [
-                    term
-                    for term in note_terms
-                    if all(part in term for part in query.casefold().split())
-                ]
-                if matches or note_matches:
-                    from directorx.media.models import MediaSearchHit
-
-                    hits.append(
-                        MediaSearchHit(
-                            asset=asset,
-                            score=0.7,
-                            matched_by=["human" if matches else "notes"],
-                            matched_terms=(
-                                [m["value"] for m in matches] or note_matches
-                            ),
-                        )
-                    )
-            hits = hits[:limit]
             payload = []
-            for hit in hits:
+            for hit in result["hits"]:
                 item = self._assets_payload([hit.asset])[0]
                 evidence = {
                     "title": "File name or title",
                     "tag": "Tag on this media",
                     "notes": "Notes or description",
-                    "description": "Note or scene description",
                     "transcript": "Subtitle or transcript",
-                    "scene": "Scene metadata",
-                    "human": "Your observation",
                     "fts": "Full-text index",
                     "keyword": "Matching text",
                 }
@@ -456,7 +458,6 @@ class MediaWorkbench:
                     {
                         "score": hit.score,
                         "matched_terms": hit.matched_terms,
-                        "matched_scenes": hit.matched_scene_ids,
                         "why": [
                             {
                                 "label": evidence.get(by, by.replace("_", " ").title()),
@@ -470,13 +471,18 @@ class MediaWorkbench:
         return {
             "query": query,
             "hits": payload,
-            "notes": []
-            if hits
-            else [
-                "No match yet. Try a simpler word, a tag, or a transcript phrase; "
-                "add a caption if this clip still needs analysis."
-            ],
+            "total": result["total"],
+            "page": page,
+            "page_size": limit,
+            "pages": result["pages"],
+            "has_more": result["has_more"],
             "lexical": True,
+            "notes": []
+            if payload
+            else [
+                "No indexed match yet. Try a simpler word or tag; "
+                "save a note or index the clip's available text."
+            ],
         }
 
     def refresh(self) -> dict[str, Any]:
@@ -676,6 +682,38 @@ class MediaWorkbench:
         self._tag_cache = None
         return {"added": len(assets), **self.overview()}
 
+    def launch_project(
+        self, project_id: str, *, config_path: str | None = None
+    ) -> dict[str, Any]:
+        return self.tasks.launch(
+            project_id, config_path=Path(config_path) if config_path else None
+        )
+
+    def project_plan(
+        self, project_id: str, *, config_path: str | None = None
+    ) -> dict[str, Any]:
+        return self.tasks.build_plan(
+            project_id,
+            config_path=Path(config_path) if config_path else None,
+            write=True,
+        )
+
+    def export_archive(self) -> dict[str, Any]:
+        return export_archive(self.library, self)
+
+    def preview_archive(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._query_lock:
+            return plan_restore(self.library, self, payload)
+
+    def restore_archive(
+        self, payload: dict[str, Any], *, resolve: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        with self._mutation_lock, self._query_lock:
+            result = restore_archive(self.library, self, payload, resolve=resolve)
+        self._tag_cache = None
+        self._folder_cache = None
+        return result
+
     def serve(self, host: str = "127.0.0.1", port: int = 8787) -> None:
         server = create_server(self, host=host, port=port)
         try:
@@ -710,12 +748,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _body(self) -> dict[str, Any]:
+    def _body(self, max_bytes: int = 2_000_000) -> dict[str, Any]:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
             raise ValueError("Invalid content length") from exc
-        if length > 2_000_000:
+        if length < 0 or length > max_bytes:
             raise ValueError("Request is too large")
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -788,7 +826,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     kind=query.get("kind"),
                     tag=query.get("tag"),
                     status=query.get("status"),
-                    limit=int(query.get("limit", "48")),
+                    limit=int(query.get("limit", query.get("page_size", "48"))),
+                    page=int(query.get("page", "1")),
                 )
             )
             return
@@ -844,11 +883,69 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if path == "/api/analysis/pause" and method == "POST":
             self._json(wb.pause(bool(self._body().get("paused"))))
             return
+        if path == "/api/archive/export" and method == "GET":
+            archive = wb.export_archive()
+            body = json.dumps(archive, ensure_ascii=False, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header(
+                "Content-Disposition", 'attachment; filename="directorx-curation.json"'
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/archive/preview" and method == "POST":
+            self._json(wb.preview_archive(self._body(25_000_000)))
+            return
+        if path == "/api/archive/restore" and method == "POST":
+            payload = self._body(25_000_000)
+            resolve = payload.pop("resolve", None)
+            if resolve is not None and not isinstance(resolve, dict):
+                raise ValueError("resolve must map archived asset IDs to catalog IDs")
+            self._json(wb.restore_archive(payload, resolve=resolve))
+            return
         if path == "/api/refresh" and method == "POST":
             self._json(wb.refresh())
             return
         if path == "/api/reference" and method == "POST":
             self._json(wb.link_reference(str(self._body().get("path", ""))), 201)
+            return
+        if path == "/api/runs" and method == "GET":
+            self._json({"runs": wb.tasks.list(project_id=query.get("project_id"))})
+            return
+        if len(parts) >= 3 and parts[:2] == ["api", "runs"]:
+            if method == "GET" and len(parts) == 3:
+                self._json(wb.tasks.get(parts[2]))
+                return
+            if method == "GET" and len(parts) == 4 and parts[3] == "video":
+                run = wb.tasks.get(parts[2])
+                if run["status"] != "completed" or not run.get("final_video"):
+                    raise KeyError("Final video is not available")
+                video_path = Path(run["final_video"]).resolve()
+                if not video_path.is_file():
+                    raise KeyError("Final video is no longer available")
+                self._file_response(video_path, "video/mp4")
+                return
+            if method == "DELETE" and len(parts) == 3:
+                self._json(wb.tasks.stop(parts[2]))
+                return
+        if (
+            len(parts) == 4
+            and parts[:2] == ["api", "projects"]
+            and method == "POST"
+            and parts[3] == "launch"
+        ):
+            body = self._body()
+            self._json(
+                wb.launch_project(
+                    parts[2],
+                    config_path=body.get("config_path") or query.get("config_path"),
+                ),
+                202,
+            )
             return
         if path == "/api/projects" and method == "POST":
             body = self._body()
@@ -879,6 +976,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return
             if len(parts) == 4 and parts[3] == "content" and method == "PATCH":
                 self._json(wb.update_project(project_id, self._body()))
+                return
+            if len(parts) == 4 and parts[3] == "plan" and method == "POST":
+                body = self._body()
+                self._json(
+                    wb.project_plan(project_id, config_path=body.get("config_path")),
+                    201,
+                )
                 return
             if (
                 len(parts) == 4

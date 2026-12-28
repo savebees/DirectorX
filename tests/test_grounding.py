@@ -762,3 +762,156 @@ def test_scene_retriever_keeps_candidate_coordinates_local_to_each_source(
     assert by_anchor["source-01-scene-00000"].source_video == first_source
     assert by_anchor["source-02-scene-00000"].source_video == second_source
     assert by_anchor["source-02-scene-00000"].scene_ids == ["source-02-scene-00000"]
+
+
+def test_grounding_loader_enforces_declared_source_policy(tmp_path: Path) -> None:
+    import json
+
+    from directorx.coordination import AgentRole, ArtifactRef, TaskContext
+
+    allowed, blocked = tmp_path / "allowed.mp4", tmp_path / "blocked.mp4"
+    allowed.write_bytes(b"video")
+    blocked.write_bytes(b"video")
+    provider = HashingEmbeddingProvider(dimension=64)
+    scenes = [
+        Scene(
+            id="allowed-scene",
+            source_video=allowed,
+            source_range=TimeRange(start_s=0, end_s=4),
+            caption="allowed",
+        ),
+        Scene(
+            id="blocked-scene",
+            source_video=blocked,
+            source_range=TimeRange(start_s=0, end_s=4),
+            caption="blocked",
+        ),
+    ]
+    index = VideoIndex(video_path=allowed, duration_s=8, scenes=scenes)
+    search = tmp_path / "search.sqlite3"
+    SceneSearchStore(search, provider).build(
+        index, asyncio.run(provider.embed([scene_document(s) for s in scenes]))
+    )
+    (tmp_path / "index.json").write_text(index.model_dump_json(), encoding="utf-8")
+    summary = StorySummary(
+        title="Test",
+        short_summary="Short",
+        sequences=[
+            StorySequence(
+                id="sequence-0001",
+                title="Scenes",
+                short_summary="Allowed only",
+                scene_ids=[s.id for s in scenes],
+            )
+        ],
+        acts=[
+            StoryAct(
+                id="act-1",
+                title="Act",
+                short_summary="All",
+                sequence_ids=["sequence-0001"],
+                source_scene_ids=[s.id for s in scenes],
+            )
+        ],
+    )
+    (tmp_path / "story-summary.json").write_text(
+        summary.model_dump_json(), encoding="utf-8"
+    )
+    storyboard = Storyboard(
+        title="Test",
+        logline="Shot",
+        narrative_angle="visual",
+        target_duration_s=2,
+        beats=[
+            StoryBeat(
+                id="beat-1",
+                purpose="show",
+                story_content="story",
+                visual_intent="visual",
+                narration="hello",
+                target_duration_s=2,
+                mood="calm",
+                source_sequence_ids=["sequence-0001"],
+                evidence_scene_ids=["allowed-scene", "blocked-scene"],
+            )
+        ],
+    )
+    (tmp_path / "storyboard.json").write_text(
+        storyboard.model_dump_json(), encoding="utf-8"
+    )
+    task = TaskContext(
+        task_id="t",
+        assignee=AgentRole.GROUNDING,
+        objective="ground",
+        input_artifacts=[
+            ArtifactRef(name="video-index", path=tmp_path / "index.json"),
+            ArtifactRef(name="scene-search-database", path=search),
+            ArtifactRef(name="story-summary", path=tmp_path / "story-summary.json"),
+            ArtifactRef(name="storyboard", path=tmp_path / "storyboard.json"),
+        ],
+        expected_output="grounding",
+        acceptance_criteria=["valid result"],
+    )
+    original, _, _, _ = GroundingAgent._load_artifacts(task)
+    assert {scene.id for scene in original.scenes} == {"allowed-scene", "blocked-scene"}
+    policy = tmp_path / "source-policy.json"
+    policy.write_text(
+        json.dumps({"allowed_source_videos": [str(allowed.resolve())]}),
+        encoding="utf-8",
+    )
+    task.input_artifacts.append(ArtifactRef(name="source-policy", path=policy))
+    # With a story hierarchy limited to the allowed clip, the index excludes
+    # the blocked clip at the actual grounding boundary, preserving local coords.
+    allowed_summary = summary.model_copy(
+        update={
+            "sequences": [
+                summary.sequences[0].model_copy(update={"scene_ids": ["allowed-scene"]})
+            ],
+            "acts": [
+                summary.acts[0].model_copy(
+                    update={"source_scene_ids": ["allowed-scene"]}
+                )
+            ],
+        }
+    )
+    (tmp_path / "story-summary.json").write_text(
+        allowed_summary.model_dump_json(), encoding="utf-8"
+    )
+    allowed_story = storyboard.model_copy(
+        update={
+            "beats": [
+                storyboard.beats[0].model_copy(
+                    update={"evidence_scene_ids": ["allowed-scene"]}
+                )
+            ]
+        }
+    )
+    (tmp_path / "storyboard.json").write_text(
+        allowed_story.model_dump_json(), encoding="utf-8"
+    )
+    filtered, filtered_summary, filtered_story, _ = GroundingAgent._load_artifacts(task)
+    assert [scene.id for scene in filtered.scenes] == ["allowed-scene"]
+    requests = GroundingAgent._shot_requests(
+        filtered_story, filtered_summary, filtered, None
+    )
+    assert requests[0].evidence_scene_ids == ["allowed-scene"]
+    policy.write_text(
+        json.dumps({"allowed_source_videos": [str(blocked.resolve())]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unknown scene"):
+        GroundingAgent._load_artifacts(task)
+    (tmp_path / "story-summary.json").write_text(
+        summary.model_dump_json(), encoding="utf-8"
+    )
+    (tmp_path / "storyboard.json").write_text(
+        storyboard.model_dump_json(), encoding="utf-8"
+    )
+    policy.write_text(
+        json.dumps(
+            {"allowed_source_videos": [str(blocked.resolve()), str(allowed.resolve())]}
+        ),
+        encoding="utf-8",
+    )
+    restored, _, _, _ = GroundingAgent._load_artifacts(task)
+    assert {scene.id for scene in restored.scenes} == {"allowed-scene", "blocked-scene"}

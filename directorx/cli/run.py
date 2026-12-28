@@ -51,6 +51,7 @@ async def _run(args: argparse.Namespace) -> None:
         music_index_path=music_index,
         music_track=args.music_track,
         resume=args.resume,
+        allowed_source_videos=args.allowed_source,
     )
     print(f"PROJECT_ID={state['project_id']}")
     print(f"CURRENT_STAGE={state.get('current_stage', '')}")
@@ -81,6 +82,16 @@ def parser() -> argparse.ArgumentParser:
     brief.add_argument("--brief")
     brief.add_argument("--brief-file", type=Path)
     value.add_argument("--project-id")
+    value.add_argument(
+        "--allowed-source",
+        action="append",
+        type=Path,
+        default=None,
+        help=(
+            "Restrict grounding to these video files; every --video must be included. "
+            "Used by project-bin runs to prevent grounding outside the chosen sources."
+        ),
+    )
     value.add_argument(
         "--resume",
         action="store_true",

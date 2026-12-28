@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from directorx.workbench import MediaWorkbench
+
 
 def test_workbench_catalog_api_corrections_and_project_flow(tmp_path: Path) -> None:
     from directorx.workbench import MediaWorkbench
@@ -350,3 +352,413 @@ def test_thumbnail_media_range_download_and_reject_unknown_asset(
         server.shutdown()
         server.server_close()
         wb.close()
+
+
+def _make_asset(wb, name="clip", *, fingerprint="a" * 64, asset_id="asset-00001", **kw):
+    from directorx.media.models import MediaAsset
+
+    path = wb.library.root / "videos" / f"{name}.mp4"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"media-" + asset_id.encode())
+    return MediaAsset(
+        id=asset_id,
+        kind="video",
+        title=name,
+        path=path,
+        size_bytes=1,
+        fingerprint=fingerprint,
+        duration_s=4,
+        width=640,
+        height=360,
+        **kw,
+    )
+
+
+def test_removing_observation_keeps_other_notes_and_search_is_accurate(
+    tmp_path: Path,
+) -> None:
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb)
+    wb.library._write_asset(asset)
+    observed = wb.add_observation(asset.id, "scene", "blue boat at harbor")
+    wb.patch_asset(asset.id, {"notes": ["human note kept"]})
+    note = wb.add_observation(asset.id, "description", "human shot")
+    assert wb.search("harbor")["total"] == 1
+    assert "blue" in wb.asset_detail(asset.id)["note_terms"]
+    assert "boat" in wb.asset_detail(asset.id)["note_terms"]
+    detail = wb.delete_observation(asset.id, observed["observation"]["id"])
+    assert "blue" not in detail["note_terms"]
+    assert "boat" not in detail["note_terms"]
+    assert detail["notes"] == ["human note kept", "Human observation: human shot"]
+    assert wb.search("harbor")["total"] == 0
+    wb.delete_observation(asset.id, note["observation"]["id"])
+    assert wb.asset_detail(asset.id)["notes"] == ["human note kept"]
+    assert wb.search("human observation")["total"] == 0
+    assert wb.search("human shot")["total"] == 0
+    assert wb.search("harbor")["total"] == 0
+    assert wb.search("kept")["total"] == 1
+
+
+def test_search_pages_cover_all_matches_and_honor_type(tmp_path: Path) -> None:
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    for i in range(70):
+        asset = _make_asset(
+            wb, f"harbor-{i}", fingerprint=f"{i + 1:064}", asset_id=f"asset-{i + 1:05}"
+        )
+        wb.library._write_asset(asset)
+    first = wb.search("harbor", limit=32, page=1)
+    second = wb.search("harbor", limit=32, page=2)
+    third = wb.search("harbor", limit=32, page=3)
+    assert first["total"] == 70 and first["pages"] == 3 and first["has_more"]
+    ids = [hit["id"] for hit in first["hits"] + second["hits"] + third["hits"]]
+    assert len(set(ids)) == 70 and len(ids) == 70
+    assert wb.search("harbor", kind="audio")["total"] == 0
+    assert len(wb.search("harbor", kind="video", limit=8)["hits"]) == 8
+    with pytest.raises(ValueError):
+        wb.search("harbor", page=0)
+
+
+def test_restored_observation_notes_do_not_get_lost_on_subsequent_manual_save(
+    tmp_path: Path,
+) -> None:
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb)
+    wb.library._write_asset(asset)
+    observation = wb.add_observation(asset.id, "scene", "harbor gate")
+    # An explicit human UI save must not overwrite notes it doesn't own.
+    saved = wb.patch_asset(asset.id, {"notes": ["Only ordinary notes"]})
+    assert saved["notes"] == ["Only ordinary notes", "Human scene: harbor gate"]
+    after = wb.delete_observation(asset.id, observation["observation"]["id"])
+    assert after["notes"] == ["Only ordinary notes"]
+    assert after["human_observations"] == []
+    assert wb.search("harbor gate")["total"] == 0
+
+
+def test_archive_export_preview_and_restore_match_by_fingerprint_and_keep_local_work(
+    tmp_path: Path,
+) -> None:
+    from directorx.workbench.archive import (
+        export_archive,
+        plan_restore,
+        restore_archive,
+    )
+
+    src = MediaWorkbench(tmp_path / "source", background=False)
+    asset = _make_asset(src, "harbor", fingerprint="e" * 64, tags=["sea"])
+    src.library._write_asset(asset)
+    first = src.add_observation(asset.id, "label", "night harbor")
+    scene = src.add_observation(asset.id, "scene", "distant boats")
+    desc = src.add_observation(asset.id, "description", "blue lantern")
+    src.patch_asset(asset.id, {"title": "Edited title", "notes": ["My note"]})
+    src.create_selection("Opening shots", [asset.id], "Quiet start")
+    project = src.create_project("Harbor", "Returning boats", 42)
+    src.assign_assets(project["id"], [asset.id])
+    archive = export_archive(src.library, src)
+    assert archive["assets"][0]["title"] == "Edited title"
+    assert len(archive["assets"][0]["observations"]) == 3
+
+    target = MediaWorkbench(tmp_path / "target", background=False)
+    moved = _make_asset(
+        target,
+        "harbor",
+        fingerprint="e" * 64,
+        asset_id="asset-00007",
+        tags=["local"],
+        notes=["Kept local note"],
+    )
+    target.library._write_asset(moved)
+    before = plan_restore(target.library, target, archive)
+    assert before["can_restore"] and before["matched"] == 1
+    untouched = target.asset_detail(moved.id)
+    assert untouched["tags"] == ["local"] and untouched["notes"] == ["Kept local note"]
+    result = restore_archive(target.library, target, archive)
+    assert result["matched"] == 1
+    restored = target.asset_detail(moved.id)
+    assert {"local", "sea", "night harbor"} <= set(restored["tags"])
+    assert "Kept local note" in restored["notes"] and "My note" in restored["notes"]
+    assert len(restored["human_observations"]) == 3
+    assert any(row["title"] == "Opening shots" for row in target.list_selections())
+    target_project = target.project(project["id"])
+    assert (
+        target_project["name"] == "Harbor" and target_project["target_duration_s"] == 42
+    )
+    assert [row["id"] for row in target_project["assets"]] == [moved.id]
+    assert restored["title"] == moved.title == "harbor"
+    assert target.search("blue lantern")["total"] == 1
+    repeated = restore_archive(target.library, target, archive)
+    assert repeated["restored"]["observations_added"] == 0
+    assert len(target.list_selections()) == 1 and len(target.projects_list()) == 1
+    assert first["observation"]["kind"] == "label"
+    assert scene["observation"]["kind"] == "scene"
+    assert desc["observation"]["kind"] == "description"
+
+
+def test_archive_restore_refuses_unmatched_or_changed_media_atomically(
+    tmp_path: Path,
+) -> None:
+    from directorx.workbench.archive import (
+        ArchiveError,
+        export_archive,
+        plan_restore,
+        restore_archive,
+        validate_archive,
+    )
+
+    src = MediaWorkbench(tmp_path / "src", background=False)
+    asset = _make_asset(src, "clip", fingerprint="2" * 64)
+    src.library._write_asset(asset)
+    src.add_observation(asset.id, "label", "harbor keeper")
+    archive = export_archive(src.library, src)
+    target = MediaWorkbench(tmp_path / "target", background=False)
+    assert plan_restore(target.library, target, archive)["can_restore"] is False
+    with pytest.raises(ArchiveError):
+        restore_archive(target.library, target, archive)
+    assert target.overview()["human_corrected"] == 0
+    wrong = _make_asset(target, "clip", fingerprint="3" * 64)
+    target.library._write_asset(wrong)
+    with pytest.raises(ArchiveError):
+        restore_archive(target.library, target, archive, resolve={asset.id: wrong.id})
+    changed = dict(archive)
+    changed["assets"] = [dict(archive["assets"][0], tags=["tampered"])]
+    with pytest.raises(ArchiveError):
+        validate_archive(changed)
+    with pytest.raises(ArchiveError):
+        validate_archive({**archive, "version": 99})
+
+
+def test_project_plan_contains_the_project_sources_brief_and_cli_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from directorx.workbench.tasks import LaunchError
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    videos = [
+        _make_asset(
+            wb, f"shot-{i}", fingerprint=f"{i + 4:064}", asset_id=f"asset-0000{i + 1}"
+        )
+        for i in range(2)
+    ]
+    for video in videos:
+        wb.library._write_asset(video)
+    still = _make_asset(wb, "cover", fingerprint="9" * 64, asset_id="asset-00009")
+    still.kind = "image"
+    wb.library._write_asset(still)
+    project = wb.create_project(
+        "Harbor", "A brief with a newline\nand a second line", 24
+    )
+    wb.assign_assets(project["id"], [videos[1].id, videos[0].id, still.id])
+    with pytest.raises(LaunchError):
+        wb.project_plan(project["id"], config_path=str(tmp_path / "missing.toml"))
+    config = tmp_path / "config.toml"
+    config.write_text("not an actual config", encoding="utf-8")
+    plan = wb.project_plan(project["id"], config_path=str(config))
+    assert plan["project_id"] == project["id"]
+    assert plan["source_ids"] == [videos[0].id, videos[1].id]
+    assert plan["excluded_assets"][0]["id"] == still.id
+    assert (
+        Path(plan["brief_path"]).read_text(encoding="utf-8")
+        == project["brief"].rstrip() + "\n"
+    )
+    assert plan["source_paths"] == [
+        str(videos[0].path.resolve()),
+        str(videos[1].path.resolve()),
+    ]
+    assert "--target-duration" in plan["argv"] and "24.0" in plan["argv"]
+    assert plan["command"].count("--video") == 2
+    assert (
+        "newline" not in plan["command"]
+    )  # brief is written to file, never interpolated into a shell
+    project = wb.assign_assets(
+        project["id"], [video.id for video in videos], remove=True
+    )
+    with pytest.raises(LaunchError):
+        wb.project_plan(project["id"])
+    assert not wb.tasks.list(project_id=project["id"])
+
+
+def test_launch_refuses_missing_director_dependency_before_starting_a_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from directorx.workbench.tasks import LaunchError
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb, "shot", fingerprint="7" * 64)
+    wb.library._write_asset(asset)
+    project = wb.create_project("Test", "Brief", 20)
+    wb.assign_assets(project["id"], [asset.id])
+    config = tmp_path / "config.toml"
+    config.write_text("[render]\nwidth=640\n", encoding="utf-8")
+    with pytest.raises(LaunchError) as caught:
+        wb.launch_project(project["id"], config_path=str(config))
+    assert "configuration" in str(caught.value).lower()
+    assert wb.tasks.list(project_id=project["id"]) == []
+    with pytest.raises(LaunchError):
+        wb.launch_project(project["id"], config_path=str(tmp_path / "missing.toml"))
+
+
+def test_task_status_requires_real_final_video_and_review_pass(tmp_path: Path) -> None:
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb)
+    wb.library._write_asset(asset)
+    project = wb.create_project("Harbor", "A story", 20)
+    wb.assign_assets(project["id"], [asset.id])
+    plan = (
+        wb.project_plan(project["id"])
+        if (Path.cwd() / "config.toml").is_file()
+        else None
+    )
+    if plan is None:
+        pytest.skip("requires repository config for plan check")
+    plan_path = Path(plan["brief_path"])
+    assert plan_path.read_text(encoding="utf-8").strip() == project["brief"]
+    assert "--brief-file" in plan["argv"]
+    assert str(plan_path.resolve()) in plan["argv"]
+    run_dir = Path(plan["artifacts_dir"]) / plan["run_id"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_id = plan["run_id"]
+    record = {
+        "id": "run-fake01",
+        "project_id": project["id"],
+        "project_name": project["name"],
+        "run_id": run_id,
+        "artifacts_dir": plan["artifacts_dir"],
+        "log_path": str(tmp_path / "run.log"),
+        "pid": None,
+        "status": "running",
+        "message": "running",
+        "argv": [],
+        "cancelled": False,
+        "exit_code": None,
+        "created_at": "now",
+        "updated_at": "now",
+        "final_video": None,
+    }
+    wb.tasks._write(record)
+    assert wb.tasks.get("run-fake01")["status"] == "failed"
+    (run_dir / "final.mp4").write_bytes(b"nonempty video")
+    (run_dir / "review.json").write_text('{"passed": false}', encoding="utf-8")
+    record.update(status="running", exit_code=None, cancelled=False)
+    wb.tasks._write(record)
+    assert wb.tasks.get("run-fake01")["status"] == "failed"
+    (run_dir / "review.json").write_text('{"passed": true}', encoding="utf-8")
+    record.update(status="running", exit_code=0, cancelled=False)
+    wb.tasks._write(record)
+    status = wb.tasks.get("run-fake01")
+    assert status["status"] == "completed" and status["final_video"] == str(
+        (run_dir / "final.mp4").resolve()
+    )
+
+
+def test_workbench_archive_http_roundtrip_and_upload_limit(tmp_path: Path) -> None:
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from directorx.workbench import MediaWorkbench
+    from directorx.workbench.api import create_server
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb)
+    wb.library._write_asset(asset)
+    wb.add_observation(asset.id, "label", "harbor")
+    project = wb.create_project("Harbor", "Brief", 20)
+    wb.assign_assets(project["id"], [asset.id])
+    server = create_server(wb, port=0, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with urllib.request.urlopen(base + "/api/archive/export") as res:
+            payload = json.load(res)
+            assert res.headers["Content-Type"].startswith("application/json")
+            assert "attachment" in res.headers["Content-Disposition"]
+        req = urllib.request.Request(
+            base + "/api/archive/preview",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req) as res:
+                preview = json.load(res)
+        except urllib.error.HTTPError as exc:
+            raise AssertionError(exc.read().decode()) from exc
+        assert preview["valid"] and preview["matched"] == 1
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    base + "/api/archive/preview",
+                    data=b'{"bad": true}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+            )
+        assert caught.value.code == 400
+        with urllib.request.urlopen(
+            urllib.request.Request(
+                base + "/api/projects/" + project["id"] + "/plan",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+        ) as res:
+            plan = json.load(res)
+            assert plan["source_ids"] == [asset.id]
+        with urllib.request.urlopen(
+            base + "/api/runs?project_id=" + project["id"]
+        ) as res:
+            assert json.load(res)["runs"] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        wb.close()
+
+
+def test_archive_restore_keeps_same_name_project_and_avoids_duplicate_collections(
+    tmp_path: Path,
+) -> None:
+    from directorx.workbench.archive import export_archive, restore_archive
+
+    source = MediaWorkbench(tmp_path / "source", background=False)
+    asset = _make_asset(source)
+    source.library._write_asset(asset)
+    original = source.create_project("Harbor", "Old direction", 30)
+    source.assign_assets(original["id"], [asset.id])
+    source.create_selection("Picks", [asset.id], "Archive note")
+    export = export_archive(source.library, source)
+    target = MediaWorkbench(tmp_path / "target", background=False)
+    local = _make_asset(target, "new-name", asset_id="asset-00009")
+    target.library._write_asset(local)
+    current = target.create_project("Harbor", "New local direction", 24)
+    result = restore_archive(target.library, target, export)
+    assert result["restored"]["projects_added"] == 0
+    assert result["restored"]["projects_skipped"] == 1
+    assert target.project(current["id"])["brief"] == "New local direction"
+    assert [item["title"] for item in target.list_selections()] == ["Picks"]
+    assert target.search("Picks")["total"] == 1
+    assert result["restored"]["observations_added"] == 0
+
+
+def test_workbench_static_shell_has_session_store_and_named_controls() -> None:
+    root = Path(__file__).resolve().parents[1] / "directorx" / "workbench" / "static"
+    script = (root / "app.js").read_text(encoding="utf-8")
+    html = (root / "index.html").read_text(encoding="utf-8")
+    assert all(
+        part in script
+        for part in (
+            "const reviewMemory =",
+            "sessionStorage.setItem(this.key",
+            "sessionStorage.getItem(this.key)",
+            "directorx:workspace:v1:",
+            "async function validateRestoredSelection",
+            "runSearch(state.searchQuery, {background,page:state.searchPage})",
+            "host.setAttribute('role','status')",
+            "/api/archive/preview",
+            "/api/projects/",
+        )
+    )
+    assert 'id="archiveButton"' in html and 'data-view="search"' in html
+    assert ".archive-panel .file-picker" in (root / "app.css").read_text(
+        encoding="utf-8"
+    )
