@@ -346,9 +346,13 @@ async function openRunResults(runId) {
   } catch(err) {$('#runResultsBody').innerHTML=`<div class="form-error">${esc(err.message)}</div>`;}
 }
 async function previewSourceRange(path,start,end) {
+  // Backslashes in Windows run artifacts and forward slashes in catalog
+  // paths denote the same file; drive-letter casing can differ as well.
+  const norm=value=>value.replaceAll('\\','/').replace(/^(\w):\//,(_,drive)=>`${drive.toLowerCase()}:/`).toLowerCase();
   // Resolve through catalog assets, never read arbitrary filesystem paths.
-  const data=await api('/api/assets?page_size=1&search='+encodeURIComponent(path.split('/').pop()));
-  const match=(data.items||[]).find(item=>item.path===path);
+  const name=norm(path).split('/').pop();
+  const data=await api('/api/assets?page_size=3&search='+encodeURIComponent(name));
+  const match=(data.items||[]).find(item=>norm(item.path)===norm(path));
   if(!match){toast('This source is no longer in the catalog. Reconnect it to preview the range.',true);return;}
   await openAsset(match.id,{at:Number(start),endAt:Number(end)});
 }

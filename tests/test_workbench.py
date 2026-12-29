@@ -1228,11 +1228,17 @@ def test_preflight_ready_when_local_prerequisites_pass_and_warns_on_short_media(
     wb, project, config, video, music, output = _preflight_fixture(tmp_path)
     monkeypatch.setenv("VLM_API_KEY", "test-only-not-sent")
     monkeypatch.setenv("LLM_API_KEY", "test-only-not-sent")
+    # CI hosts may not have Chinese fonts. Pin the probe in both directions
+    # instead of asserting that the test machine's font inventory is "ready".
+    monkeypatch.setattr(
+        "directorx.workbench.preflight.choose_subtitle_font",
+        lambda preferred, fallbacks: "Test CJK Font",
+    )
     report = wb.preflight_project(project["id"], config_path=str(config))
     assert report["status"] == "ready", [
         item for item in report["checks"] if item["status"] in {"blocker", "warning"}
     ]
-    assert report["live"] is False and "No API quota" in report["note"]
+    assert report["live"] is False and "read-only" in report["note"].lower()
     assert (
         wb.preflight_project(project["id"], config_path=str(config))["summary"]
         == report["summary"]
@@ -1244,6 +1250,18 @@ def test_preflight_ready_when_local_prerequisites_pass_and_warns_on_short_media(
         item["name"] == "Target duration" and item["status"] == "warning"
         for item in report["checks"]
     )
+    # Missing fonts are surfaced as warnings with guidance; other local
+    # prerequisites remain valid, and this must behave identically on CI.
+    monkeypatch.setattr(
+        "directorx.workbench.preflight.choose_subtitle_font",
+        lambda preferred, fallbacks: None,
+    )
+    report = wb.preflight_project(project["id"], config_path=str(config))
+    font = next(item for item in report["checks"] if item["name"] == "Subtitle font")
+    assert font["status"] == "warning"
+    assert "render.subtitle_font" in font["next"]
+    assert report["status"] == "warning"
+    assert report["summary"]["blockers"] == 0
 
 
 def test_preflight_http_endpoint_is_read_only_and_exposes_blockers(
@@ -1476,9 +1494,9 @@ def test_run_results_preview_maps_beats_to_sources_and_compares_revisions(
         (2, 4),
     ]
     assert [
-        (c["source_video"], c["source_start_s"], c["source_end_s"])
+        (Path(c["source_video"]), c["source_start_s"], c["source_end_s"])
         for c in result["beats"][1]["clips"]
-    ] == [(str(source_b), 8.0, 10.0)]
+    ] == [(source_b, 8.0, 10.0)]
     assert (
         result["review_passed"] is True
         and "beat-2" in result["comparisons"][0]["changed_source_ranges"]
