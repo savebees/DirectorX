@@ -282,6 +282,23 @@ class ProjectTasks:
                 )
             task_id = f"run-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}"
             plan = self.build_plan(project_id, config_path=config_path, write=True)
+            from directorx.workbench.preflight import preflight_project
+
+            diagnostics = preflight_project(
+                self.workbench, project_id, config_path=config_file
+            )
+            blockers = [
+                item for item in diagnostics["checks"] if item["status"] == "blocker"
+            ]
+            if blockers:
+                raise LaunchError(
+                    "Preflight found blockers: "
+                    + " | ".join(
+                        f"{item['name']}: {item['detail']}"
+                        + (f" {item['next']}" if item["next"] else "")
+                        for item in blockers
+                    )
+                )
             # Preflight config and key availability in-process. This avoids a
             # background task that only writes no VLM key after the user leaves.
             from directorx.bootstrap import create_director

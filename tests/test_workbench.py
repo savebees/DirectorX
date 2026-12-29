@@ -1070,3 +1070,203 @@ def test_refresh_restores_indexed_notes_and_scene_context_without_duplicating_th
     assert (
         saved["title"] == "old-index" and saved["tags"] == [] and saved["notes"] == []
     )
+
+
+def _preflight_fixture(tmp_path: Path):
+    """A valid local setup using tiny synthetic media; still no provider calls."""
+    import json
+    import subprocess
+
+    from directorx.workbench import MediaWorkbench
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    path = tmp_path / "source.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10:duration=4",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+    )
+    asset = wb.library.add(path)
+    project = wb.create_project("Demo ready", "Make a short story from the harbor.", 2)
+    wb.assign_assets(project["id"], [asset.id])
+    config = tmp_path / "config.toml"
+    # The full strict schema is still required; reuse the known working config.
+    config.write_text(
+        (Path.cwd() / "config.toml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    music = tmp_path / "music"
+    music.mkdir()
+    (music / "harbor.wav").write_bytes(b"RIFF mock music fixture")
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        .replace('music_dir = "media/music"', f'music_dir = "{music.as_posix()}"')
+        .replace(
+            'artifacts_dir = "artifacts"',
+            f'artifacts_dir = "{(tmp_path / "output").as_posix()}"',
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "music-index.json").write_text(
+        json.dumps(
+            {
+                "model_name": "laion/larger_clap_music",
+                "embedding_dimension": 4,
+                "entries": [
+                    {
+                        "track": {
+                            "path": str(music / "harbor.wav"),
+                            "title": "harbor",
+                            "duration_s": 10,
+                        },
+                        "embedding": [1, 0, 0, 0],
+                        "analysis_windows": [],
+                        "model_name": "laion/larger_clap_music",
+                    }
+                ],
+                "library_fingerprint": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return wb, project, config, path, music, output
+
+
+def test_preflight_reports_actionable_blockers_without_starting_or_changing_media(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from directorx.workbench.tasks import LaunchError
+
+    wb, project, config, video, music, output = _preflight_fixture(tmp_path)
+    monkeypatch.delenv("VLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    report = wb.preflight_project(project["id"], config_path=str(config))
+    blockers = {
+        item["name"]: item for item in report["checks"] if item["status"] == "blocker"
+    }
+    assert set(blockers) == {"VLM API key", "LLM API key"}
+    assert "VLM_API_KEY" in blockers["VLM API key"]["detail"]
+    assert "VLM_API_KEY" in blockers["VLM API key"]["next"]
+    assert report["status"] == "blocked" and report["summary"]["blockers"] == 2
+    assert any(
+        item["area"] == "Music" and item["status"] == "pass"
+        for item in report["checks"]
+    )
+    assert any(
+        item["area"] == "Output" and item["status"] == "pass"
+        for item in report["checks"]
+    )
+    assert wb.tasks.list(project_id=project["id"]) == []
+    assert not list(output.glob("run-*.json"))
+    before = video.read_bytes()
+    with pytest.raises(LaunchError, match="Preflight found blockers: VLM API key"):
+        wb.launch_project(project["id"], config_path=str(config))
+    assert wb.tasks.list(project_id=project["id"]) == []
+    assert video.read_bytes() == before
+
+    # A stale index is a separate, clearly actionable music blocker.
+    index_path = output / "music-index.json"
+    stale = json.loads(index_path.read_text(encoding="utf-8"))
+    stale["model_name"] = "different-model"
+    index_path.write_text(json.dumps(stale), encoding="utf-8")
+    report = wb.preflight_project(project["id"], config_path=str(config))
+    blocker = next(
+        item
+        for item in report["checks"]
+        if item["name"] == "Music index" and item["status"] == "blocker"
+    )
+    assert "embedding model changed" in blocker["detail"]
+    assert "music_index" in blocker["next"] and "--force" in blocker["next"]
+    # Missing config, brief, music and malformed media have distinct guidance.
+    (music / "harbor.wav").unlink()
+    index_path.unlink()
+    report = wb.preflight_project(
+        project["id"], config_path=str(tmp_path / "missing.toml")
+    )
+    names = {
+        item["name"]: item for item in report["checks"] if item["status"] == "blocker"
+    }
+    assert "Configuration file" in names
+    wb.update_project(project["id"], {"brief": ""})
+    report = wb.preflight_project(project["id"], config_path=str(config))
+    assert any(
+        item["name"] == "Creative brief" and item["status"] == "blocker"
+        for item in report["checks"]
+    )
+    assert any(
+        item["name"] == "Music library" and item["status"] == "blocker"
+        for item in report["checks"]
+    )
+    video.unlink()
+    report = wb.preflight_project(project["id"], config_path=str(config))
+    assert any(
+        item["name"].startswith("Source ·") and item["status"] == "blocker"
+        for item in report["checks"]
+    )
+
+
+def test_preflight_ready_when_local_prerequisites_pass_and_warns_on_short_media(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    wb, project, config, video, music, output = _preflight_fixture(tmp_path)
+    monkeypatch.setenv("VLM_API_KEY", "test-only-not-sent")
+    monkeypatch.setenv("LLM_API_KEY", "test-only-not-sent")
+    report = wb.preflight_project(project["id"], config_path=str(config))
+    assert report["status"] == "ready", [
+        item for item in report["checks"] if item["status"] in {"blocker", "warning"}
+    ]
+    assert report["live"] is False and "No API quota" in report["note"]
+    assert (
+        wb.preflight_project(project["id"], config_path=str(config))["summary"]
+        == report["summary"]
+    )
+    wb.update_project(project["id"], {"target_duration_s": 60})
+    report = wb.preflight_project(project["id"], config_path=str(config))
+    assert report["status"] == "warning"
+    assert any(
+        item["name"] == "Target duration" and item["status"] == "warning"
+        for item in report["checks"]
+    )
+
+
+def test_preflight_http_endpoint_is_read_only_and_exposes_blockers(
+    tmp_path: Path,
+) -> None:
+    import json
+    import threading
+    import urllib.request
+
+    from directorx.workbench.api import create_server
+
+    wb, project, config, video, music, output = _preflight_fixture(tmp_path)
+    server = create_server(wb, port=0, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        quoted = urllib.request.quote(str(config))
+        path = f"/api/projects/{project['id']}/preflight?config_path={quoted}"
+        with urllib.request.urlopen(base + path) as response:
+            report = json.loads(response.read())
+        assert set(report) >= {"status", "checks", "summary", "live", "project_id"}
+        assert report["project_id"] == project["id"] and report["live"] is False
+        assert wb.tasks.list(project_id=project["id"]) == []
+        with urllib.request.urlopen(base + "/") as response:
+            html = response.read().decode()
+        assert 'src="/app.js' in html
+    finally:
+        server.shutdown()

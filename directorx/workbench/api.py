@@ -16,6 +16,7 @@ from directorx.media import MediaAsset, MediaImportError, MediaLibrary
 from directorx.media.catalog_search import query_terms, search_catalog, search_cues
 from directorx.workbench.archive import export_archive, plan_restore, restore_archive
 from directorx.workbench.clips import ClipService
+from directorx.workbench.preflight import preflight_project
 from directorx.workbench.tasks import ProjectTasks
 
 
@@ -775,6 +776,15 @@ class MediaWorkbench:
             project_id, config_path=Path(config_path) if config_path else None
         )
 
+    def preflight_project(
+        self, project_id: str, *, config_path: str | None = None
+    ) -> dict[str, Any]:
+        return preflight_project(
+            self,
+            project_id,
+            config_path=Path(config_path) if config_path else None,
+        )
+
     def project_plan(
         self, project_id: str, *, config_path: str | None = None
     ) -> dict[str, Any]:
@@ -1022,6 +1032,16 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             if method == "DELETE" and len(parts) == 3:
                 self._json(wb.tasks.stop(parts[2]))
                 return
+        if (
+            len(parts) == 4
+            and parts[:2] == ["api", "projects"]
+            and method == "GET"
+            and parts[3] == "preflight"
+        ):
+            self._json(
+                wb.preflight_project(parts[2], config_path=query.get("config_path"))
+            )
+            return
         if (
             len(parts) == 4
             and parts[:2] == ["api", "projects"]
