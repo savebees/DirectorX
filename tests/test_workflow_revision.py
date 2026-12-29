@@ -317,6 +317,11 @@ def test_narration_issue_routes_revision_to_narration_only(tmp_path: Path) -> No
     assert (revision_dir / "narration.json").is_file()
     assert not (revision_dir / "storyboard.json").exists()
     assert (artifacts / "final.mp4").read_bytes() == b"render-2"
+    original = artifacts / "revisions" / "00-original"
+    assert (original / "review.json").is_file()
+    assert (original / "timeline.json").is_file()
+    assert (original / "storyboard.json").is_file()
+    assert '"passed":false' in (original / "review.json").read_text().replace(" ", "")
 
 
 class NarrationRevisionDirector(RevisionDirector):

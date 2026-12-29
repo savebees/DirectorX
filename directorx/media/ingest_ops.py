@@ -157,7 +157,13 @@ class MediaIngestOperations:
         asset = MediaAsset(
             id=identifier,
             kind=kind,
-            title=path.stem,
+            # Existing titles are human annotations; rescanning must not reset
+            # a captioned or hand-named asset back to its filename.
+            title=(
+                str(row["title"])
+                if row is not None and str(row["title"]).strip()
+                else path.stem
+            ),
             path=path,
             status="available",
             duration_s=probe.get("duration_s"),

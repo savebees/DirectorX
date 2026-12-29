@@ -1772,3 +1772,13 @@ option {
 .preflight-item.blocker .preflight-badge { color: #ffc2b8; border-color: #a65d51; }
 .preflight-item.warning .preflight-badge { color: #f1ce8c; border-color: #97733e; }
 .preflight-item.pass .preflight-badge { color: #9bd7b3; border-color: #4e8063; }
+
+
+.run-beat { border: 1px solid var(--line); border-radius: 7px; padding: 12px; margin-top: 9px; }
+.run-beat-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.run-beat p { margin: 6px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.run-source-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line); font-size: 12px; overflow-wrap: anywhere; }
+.run-revision { border: 1px solid var(--line); border-radius: 7px; padding: 10px; margin-top: 9px; font-size: 12px; }
+.run-revision summary { cursor: pointer; font-weight: 550; }
+.run-revision ul { padding-left: 20px; }
+`;

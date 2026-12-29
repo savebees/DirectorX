@@ -936,6 +936,9 @@ def test_source_clips_extract_only_their_range_and_keep_subtitles_searchable(
         full.id, {"start_s": 0.5, "end_s": 2.5, "caption": "Renamed range"}
     )
     assert same["id"] == clip["id"] and same["clip"]["caption"] == "Renamed range"
+    wb.library.scan(wb.library.root / "clips")
+    assert wb.library.get(clip["id"]).title == "Renamed range"
+    assert wb.library.get(full.id).title == "source"
     with pytest.raises(ValueError, match="End is beyond"):
         wb.create_clip(full.id, {"start_s": 5.5, "end_s": 30})
     with pytest.raises(ValueError, match="later than start"):
@@ -1268,5 +1271,279 @@ def test_preflight_http_endpoint_is_read_only_and_exposes_blockers(
         with urllib.request.urlopen(base + "/") as response:
             html = response.read().decode()
         assert 'src="/app.js' in html
+    finally:
+        server.shutdown()
+
+
+def test_new_run_ids_are_fresh_and_do_not_overwrite_previous_plans(
+    tmp_path: Path,
+) -> None:
+    from directorx.workbench import MediaWorkbench
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb, "source")
+    wb.library._write_asset(asset)
+    project = wb.create_project("V1", "Repeated previews", 8)
+    wb.assign_assets(project["id"], [asset.id])
+    config = tmp_path / "config.toml"
+    config.write_text("[paths]\n", encoding="utf-8")
+    first = wb.tasks.build_plan(project["id"], config_path=config)
+    first_path = Path(first["brief_path"])
+    first_brief = first_path.read_text(encoding="utf-8")
+    # Save a run record without launching it, then rerun planning from scratch
+    # for the same project. The earlier brief and run id remain distinct.
+    target = Path(first["artifacts_dir"]) / first["run_id"]
+    target.mkdir(parents=True)
+    (target / "old-marker.txt").write_text("previous result", encoding="utf-8")
+    second = wb.tasks.build_plan(project["id"], config_path=config)
+    assert first["run_id"] != second["run_id"]
+    assert first["run_id"] not in second["argv"] and second["run_id"] in second["argv"]
+    assert first_path.read_text(encoding="utf-8") == first_brief
+    assert (target / "old-marker.txt").read_text(encoding="utf-8") == "previous result"
+    assert not (Path(second["artifacts_dir"]) / second["run_id"]).exists()
+    third = wb.tasks.build_plan(project["id"], config_path=config)
+    assert len({first["run_id"], second["run_id"], third["run_id"]}) == 3
+    assert not (Path(third["artifacts_dir"]) / third["run_id"]).exists()
+
+
+def test_run_results_preview_maps_beats_to_sources_and_compares_revisions(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from directorx.core.models import (
+        EditTimeline,
+        GroundedClip,
+        GroundingManifest,
+        ReviewIssue,
+        ReviewReport,
+        StoryBeat,
+        Storyboard,
+        TimelineBeat,
+        TimeRange,
+    )
+    from directorx.workbench.results import build_run_results
+
+    source_a = tmp_path / "harbor.mp4"
+    source_b = tmp_path / "studio.mp4"
+    source_a.write_bytes(b"source")
+    source_b.write_bytes(b"source")
+    root = tmp_path / "artifacts" / "run-example"
+
+    def clip(beat, start, end, src=source_a):
+        return GroundedClip(
+            shot_id=f"shot-{beat}",
+            beat_id=beat,
+            source_scene_ids=["scene-0001"],
+            source_range=TimeRange(start_s=start, end_s=end),
+            source_video=src,
+            target_duration_s=2,
+            confidence=0.9,
+            evidence_frame_ids=["frame-1"],
+            evidence_timestamps_s=[start + 0.1],
+            rationale="Verified.",
+        )
+
+    def beat(identifier, narration, intent="Watch the harbor"):
+        return StoryBeat(
+            id=identifier,
+            purpose="Advance the story",
+            story_content=f"Scene {identifier}",
+            narration=narration,
+            visual_intent=intent,
+            mood="calm",
+            target_duration_s=2,
+            source_sequence_ids=["seq"],
+            evidence_scene_ids=["scene-0001"],
+        )
+
+    old_board = Storyboard(
+        title="Cut",
+        logline="Logline",
+        narrative_angle="Angle",
+        target_duration_s=4,
+        beats=[beat("beat-1", "First."), beat("beat-2", "Second.")],
+    )
+    new_board = old_board.model_copy(
+        update={
+            "beats": [
+                old_board.beats[0],
+                beat("beat-2", "Second revised.", "Watch the studio"),
+            ]
+        }
+    )
+
+    def timeline(c1, c2):
+        return EditTimeline(
+            source_video=source_a,
+            clips=[c1, c2],
+            beats=[
+                TimelineBeat(
+                    beat_id="beat-1",
+                    clip_ids=[c1.shot_id],
+                    start_s=0,
+                    duration_s=2,
+                    narration_duration_s=2,
+                ),
+                TimelineBeat(
+                    beat_id="beat-2",
+                    clip_ids=[c2.shot_id],
+                    start_s=2,
+                    duration_s=2,
+                    narration_duration_s=2,
+                ),
+            ],
+            target_duration_s=4,
+            duration_s=4,
+            voice_coverage=0.75,
+            freeze_duration_s=0,
+        )
+
+    def grounding(c1, c2):
+        return GroundingManifest(
+            source_video=source_a,
+            clips=[c1, c2],
+            target_duration_s=4,
+            source_duration_s=4,
+        )
+
+    old_c1, old_c2 = clip("beat-1", 1, 3), clip("beat-2", 5, 7)
+    new_c1, new_c2 = clip("beat-1", 1, 3), clip("beat-2", 8, 10, source_b)
+    timeline_path = root / "timeline.json"
+
+    def write_model(path, model):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(model.model_dump_json(), encoding="utf-8")
+
+    write_model(timeline_path, timeline(new_c1, new_c2))
+    write_model(root / "storyboard.json", new_board)
+    write_model(root / "grounding.json", grounding(new_c1, new_c2))
+    write_model(
+        root / "review.json",
+        ReviewReport(passed=True, summary="Revised shot is coherent now."),
+    )
+    original = root / "revisions" / "00-original"
+    write_model(original / "timeline.json", timeline(old_c1, old_c2))
+    write_model(original / "storyboard.json", old_board)
+    write_model(original / "grounding.json", grounding(old_c1, old_c2))
+    write_model(
+        original / "review.json",
+        ReviewReport(
+            passed=False,
+            summary="The second shot is wrong.",
+            issues=[
+                ReviewIssue(
+                    timestamp_s=2.5, kind="visual", description="Wrong studio shot."
+                )
+            ],
+        ),
+    )
+    revision = root / "revisions" / "01"
+    write_model(revision / "timeline.json", timeline(new_c1, new_c2))
+    write_model(revision / "grounding.json", grounding(new_c1, new_c2))
+    write_model(revision / "storyboard.json", old_board)
+    write_model(
+        revision / "review.json",
+        ReviewReport(passed=True, summary="Revised shot is coherent now."),
+    )
+    (revision / "revision.json").write_text(
+        json.dumps(
+            {
+                "revision": 1,
+                "revision_target": "grounding",
+                "revision_targets": ["grounding"],
+                "affected_beat_ids": ["beat-2"],
+                "issues": [
+                    ReviewIssue(
+                        timestamp_s=2.5, kind="visual", description="Wrong studio shot."
+                    ).model_dump(mode="json")
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    record = {
+        "id": "run-example",
+        "project_id": "p1",
+        "run_id": "run-example",
+        "status": "completed",
+        "artifacts_dir": str(root.parent),
+    }
+    result = build_run_results(record)
+    assert result["available"] and len(result["beats"]) == 2
+    assert [(b["output_start_s"], b["output_end_s"]) for b in result["beats"]] == [
+        (0, 2),
+        (2, 4),
+    ]
+    assert [
+        (c["source_video"], c["source_start_s"], c["source_end_s"])
+        for c in result["beats"][1]["clips"]
+    ] == [(str(source_b), 8.0, 10.0)]
+    assert (
+        result["review_passed"] is True
+        and "beat-2" in result["comparisons"][0]["changed_source_ranges"]
+    )
+    changed = result["comparisons"][0]["changed_source_ranges"]["beat-2"]
+    assert (
+        changed["before"][0]["source_start_s"] == 5.0
+        and changed["after"][0]["source_start_s"] == 8.0
+    )
+    assert "beat-1" not in result["comparisons"][0]["changed_source_ranges"]
+    assert result["comparisons"][0]["before_review_passed"] is False
+    assert "finished video preview" in result["notice"]
+    # Empty/partial run stays explicit instead of fabricating beats.
+    absent = build_run_results({**record, "run_id": "never-started"})
+    assert absent["available"] is False and absent["beats"] == []
+
+
+def test_run_result_artifacts_reject_traversal_and_non_artifact_files(
+    tmp_path: Path,
+) -> None:
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from directorx.workbench.api import create_server
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    assets_dir = tmp_path / "artifacts"
+    run_id = "project-edit-01"
+    run_dir = assets_dir / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "review.json").write_text(
+        '{"passed": true, "summary": "Looks coherent"}', encoding="utf-8"
+    )
+    (run_dir / "secret.txt").write_text("must not be served", encoding="utf-8")
+    (tmp_path / "secret.json").write_text('{"secret": true}', encoding="utf-8")
+    wb.tasks._write(
+        {
+            "id": "run-safe",
+            "project_id": "p",
+            "run_id": run_id,
+            "artifacts_dir": str(assets_dir),
+            "status": "completed",
+            "created_at": "now",
+            "updated_at": "now",
+        }
+    )
+    server = create_server(wb, port=0, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}/api/runs/run-safe"
+        with urllib.request.urlopen(base + "/artifacts/review.json") as res:
+            assert json.load(res)["passed"] is True
+        with urllib.request.urlopen(base + "/results") as res:
+            assert json.load(res)["available"] is False
+        for suffix in (
+            "/artifacts/secret.txt",
+            "/artifacts/../secret.json",
+            "/artifacts/%2E%2E/asset-00001.json",
+            "/artifacts/%2Fetc%2Fpasswd",
+        ):
+            with pytest.raises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(base + suffix)
+            assert caught.value.code in {400, 404}
     finally:
         server.shutdown()

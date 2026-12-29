@@ -135,6 +135,43 @@ class ProjectTasks:
             stream.seek(max(0, size - limit))
             return stream.read().decode("utf-8", errors="replace")
 
+    def result(self, task_id: str) -> dict[str, Any]:
+        """Read latest completed/partial outcome artifacts for one run.
+
+        Accept a run only within its recorded artifacts directory. Artifacts
+        are parsed through strict core models so malformed or stale files do
+        not masquerade as current output.
+        """
+        from directorx.workbench.results import build_run_results
+
+        record = self._refresh(self._read(task_id))
+        return build_run_results(record)
+
+    def safe_artifact(self, task_id: str, relative: str) -> Path:
+        """Expose only known run artifacts, never arbitrary filesystem paths."""
+        record = self._read(task_id)
+        run_dir = (Path(record["artifacts_dir"]) / record["run_id"]).resolve()
+        allowed = {
+            "final.mp4",
+            "subtitles.srt",
+            "review.json",
+            "timeline.json",
+            "grounding.json",
+            "storyboard.json",
+            "narration/narration.json",
+        }
+        if not isinstance(relative, str) or "\x00" in relative:
+            raise KeyError(f"Unknown run artifact: {relative}")
+        candidate = (run_dir / relative).resolve()
+        if (
+            relative not in allowed
+            or not candidate.is_relative_to(run_dir)
+            or not candidate.is_file()
+            or candidate.is_symlink()
+        ):
+            raise KeyError(f"Unknown run artifact: {relative}")
+        return candidate
+
     def _validated_project(
         self, project_id: str
     ) -> tuple[dict[str, Any], list[Any], list[str]]:
@@ -176,6 +213,47 @@ class ProjectTasks:
             )
         return result
 
+    def _next_run_id(self, project_id: str, artifacts_root: Path) -> str:
+        """Return a stable fresh id for each new launch, never a fixed slug."""
+        prior = self.list(project_id=project_id)
+        used = {row.get("run_id") for row in prior} | {row.get("id") for row in prior}
+        for row in prior:
+            if row.get("artifacts_dir") and row.get("run_id"):
+                used.add(f"{row['artifacts_dir']}::{row['run_id']}")
+        maximum = 0
+        for row in prior:
+            raw = str(row.get("run_id") or "")
+            suffix = raw.rsplit("-edit-", 1)[-1] if "-edit-" in raw else ""
+            if suffix.isdigit():
+                maximum = max(maximum, int(suffix))
+        # Real prior output directories are also reserved, so a deleted job
+        # record cannot cause a new attempt to overwrite earlier artifacts.
+        for directory in artifacts_root.glob(f"{project_id}-edit-*"):
+            suffix = directory.name.rsplit("-edit-", 1)[-1]
+            if suffix.isdigit():
+                maximum = max(maximum, int(suffix))
+        for plan_file in self._plan_paths(project_id).glob("*.json"):
+            try:
+                planned = json.loads(plan_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(planned, dict) and planned.get("project_id") == project_id:
+                used.add(str(planned.get("run_id") or ""))
+                raw = str(planned.get("run_id") or "")
+                suffix = raw.rsplit("-edit-", 1)[-1] if "-edit-" in raw else ""
+                if suffix.isdigit():
+                    maximum = max(maximum, int(suffix))
+        number = max(len(prior), maximum) + 1
+        while True:
+            candidate = f"{project_id}-edit-{number:02d}"
+            if (
+                candidate not in used
+                and f"{artifacts_root.resolve()}::{candidate}" not in used
+                and not (artifacts_root / candidate).exists()
+            ):
+                return candidate
+            number += 1
+
     def _plan_paths(self, project_id: str) -> Path:
         return self.root / "plans"
 
@@ -200,7 +278,7 @@ class ProjectTasks:
         plan_id = f"plan-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}"
         artifacts = self.library.root / ".directorx" / "workbench-artifacts"
         brief_path = self._plan_paths(project_id) / f"{project_id}-{plan_id}.md"
-        suggested_run_id = f"{project_id}-edit"
+        suggested_run_id = self._next_run_id(project_id, artifacts)
         command = [
             sys.executable,
             "-m",

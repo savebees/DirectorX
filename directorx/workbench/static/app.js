@@ -331,7 +331,26 @@ function renderRunPanel() {
   const host=$('#runPanel');if(!host)return;
   const run=state.activeRun; if(!run){host.replaceChildren();return;}
   host.className='run-status'; host.setAttribute('role','status'); host.setAttribute('aria-live','polite');
-  host.innerHTML=`<div class="run-header"><strong>Director run</strong><span class="run-state ${esc(run.status)}">${esc(run.status)}</span></div><p class="run-note">${esc(run.message)}</p>${run.artifacts_dir?`<div class="small-note" style="overflow-wrap:anywhere">Artifacts: <span style="font-family:var(--mono);font-size:11px">${esc(run.artifacts_dir)}</span></div>`:''}<div class="run-actions"><button class="button secondary small" data-action="open-run-log">${icon('sliders')} View log</button>${run.status==='completed'&&run.final_video?`<a class="side-link" href="/api/runs/${encodeURIComponent(run.id)}/video" target="_blank" rel="noopener">Open final video ↗</a>`:''}${['starting','running'].includes(run.status)?`<button class="button secondary small danger" data-action="stop-run">Stop</button>`:''}</div>`;
+  host.innerHTML=`<div class="run-header"><strong>Director run</strong><span class="run-state ${esc(run.status)}">${esc(run.status)}</span></div><p class="run-note">${esc(run.message)}</p>${run.artifacts_dir?`<div class="small-note" style="overflow-wrap:anywhere">Artifacts: <span style="font-family:var(--mono);font-size:11px">${esc(run.artifacts_dir)}</span></div>`:''}<div class="run-actions"><button class="button secondary small" data-action="open-run-log">${icon('sliders')} View log</button>${run.id?`<button class="button secondary small" data-action="open-run-results" data-run-id="${esc(run.id)}">${icon('film')} Beat &amp; revision previews</button>`:''}${run.status==='completed'&&run.final_video?`<a class="side-link" href="/api/runs/${encodeURIComponent(run.id)}/video" target="_blank" rel="noopener">Open final video ↗</a>`:''}${['starting','running'].includes(run.status)?`<button class="button secondary small danger" data-action="stop-run">Stop</button>`:''}</div>`;
+}
+async function openRunResults(runId) {
+  if(!runId)return;
+  showModal(`<div class="modal-head"><div><h2 id="modalTitle">Beat previews &amp; revisions</h2><p class="modal-sub">Timeline output times and original source ranges for this run. Preview frames come from the source files, not an unrendered intermediate cut.</p></div><button class="icon-button" data-action="close-modal" aria-label="Close dialog">${icon('close')}</button></div><div id="runResultsBody"><div class="loading">Reading run results…</div></div><div class="modal-actions"><button class="button secondary" data-action="close-modal">Close</button></div>`);
+  try {
+    const data=await api(`/api/runs/${encodeURIComponent(runId)}/results`); if(!$('#runResultsBody'))return;
+    if(!data.available){$('#runResultsBody').innerHTML=`<div class="obs-empty">${esc(data.reason||'No results yet.')}</div>`;return;}
+    const fmtPair=r=>`${r.source_name||'source'} · ${fmtTime(r.source_start_s)}–${fmtTime(r.source_end_s)}`;
+    const beatHtml=data.beats.map((beat,i)=>`<article class="run-beat"><div class="run-beat-head"><strong>Beat ${i+1} · ${esc(beat.beat_id)}</strong><span class="small-note">Output ${fmtTime(beat.output_start_s)}–${fmtTime(beat.output_end_s)}</span></div><p>${esc(beat.story_content||'')}</p>${beat.narration?`<p class="small-note"><strong>Narration:</strong> ${esc(beat.narration)}</p>`:''}${(beat.clips||[]).map(clip=>`<div class="run-source-row"><span>${esc(clip.source_name||'Unresolved source')} · <b>${fmtTime(clip.source_start_s)}–${fmtTime(clip.source_end_s)}</b></span>${clip.source_video?`<button class="button secondary small" data-action="seek-source" data-path="${esc(clip.source_video)}" data-start="${clip.source_start_s}" data-end="${clip.source_end_s}">Preview source range</button>`:'<span class="small-note">Source path unavailable</span>'}</div>`).join('')||'<p class="small-note">No mapped source clips yet.</p>'}</article>`).join('');
+    const revisions=(data.comparisons||[]).map(c=>`<details class="run-revision"><summary>Revision ${esc(String(c.revision))} · ${esc(c.before_id)} → ${esc(c.after_id)}</summary>${c.issues?.length?`<ul>${c.issues.map(issue=>`<li>${esc(issue.description)}${issue.timestamp_s!=null?` <span class="small-note">at ${fmtTime(issue.timestamp_s)}</span>`:''}</li>`).join('')}</ul>`:''}${c.range_comparison_available===false?'<p class="small-note">Earlier run did not save a comparable timeline snapshot.</p>':Object.keys(c.changed_source_ranges||{}).length?Object.entries(c.changed_source_ranges).map(([id,v])=>`<div class="small-note"><strong>${esc(id)}</strong> · before: ${v.before.map(fmtPair).join(', ')||'none'} → after: ${v.after.map(fmtPair).join(', ')||'none'}</div>`).join(''):'<p class="small-note">No recorded source-range changes for the affected beats.</p>'}${(c.changed_grounded_clips||[]).length?`<p class="small-note">Changed grounded clips: ${c.changed_grounded_clips.map(esc).join(', ')}</p>`:''}${c.before_review_passed===false?`<p class="small-note">Baseline review: not passed${c.after_review_passed===true?' → final review passed':''}</p>`:''}${Object.keys(c.before_narration||{}).some(id=>c.before_narration[id]!==c.after_narration?.[id])?Object.keys(c.before_narration).filter(id=>c.before_narration[id]!==c.after_narration?.[id]).map(id=>`<p class="small-note"><strong>Narration ${esc(id)}</strong><br>Before: ${esc(c.before_narration[id]||'untimed')}<br>After: ${esc(c.after_narration?.[id]||'untimed')}</p>`).join(''):''}</details>`).join('');
+    $('#runResultsBody').innerHTML=`<p class="small-note">${esc(data.notice||'')}</p><p class="small-note">Review: ${data.review_passed===true?'passed':data.review_passed===false?'not passed':'not recorded yet'}${data.review?.summary?' · '+esc(data.review.summary):''}</p><section><h3 class="section-title">Beat-by-beat</h3>${beatHtml||'<div class="obs-empty">No timeline beats yet.</div>'}</section><section style="margin-top:18px"><h3 class="section-title">Revision changes</h3>${revisions||'<div class="obs-empty">No promoted revisions yet.</div>'}</section>`;
+  } catch(err) {$('#runResultsBody').innerHTML=`<div class="form-error">${esc(err.message)}</div>`;}
+}
+async function previewSourceRange(path,start,end) {
+  // Resolve through catalog assets, never read arbitrary filesystem paths.
+  const data=await api('/api/assets?page_size=1&search='+encodeURIComponent(path.split('/').pop()));
+  const match=(data.items||[]).find(item=>item.path===path);
+  if(!match){toast('This source is no longer in the catalog. Reconnect it to preview the range.',true);return;}
+  await openAsset(match.id,{at:Number(start),endAt:Number(end)});
 }
 function openRunLog() {
   const run=state.activeRun;if(!run)return;
@@ -399,14 +418,14 @@ async function jumpToCue(assetId,start) {
   const openNow=state.drawerAsset?.id===assetId&&!!$('#assetDrawer');
   if(!openNow)await openAsset(assetId,{at:start}); else seekDrawerPlayer(start);
 }
-function seekDrawerPlayer(start) {
+function seekDrawerPlayer(start, end=null) {
   const player=$('#drawerPlayer');const video=player?.querySelector('video');
   if(!video||!Number.isFinite(start)||start<0){if(video)toast('This browser cannot seek the source player',true);return;}
-  const label=$('#playbackTarget');if(label)label.textContent=`Subtitle match at ${fmtTime(start)}. Playback is paused at the cue in the full source file.`;
+  const label=$('#playbackTarget');if(label)label.textContent=`Playback is paused at source ${fmtTime(start)}${end!=null?'–'+fmtTime(end):''}. Full source files stay intact.`;
   const ready=()=>{try{video.currentTime=start;}catch{toast('Seek is not available in this player',true);}};
   if(video.readyState>=1)ready();else video.addEventListener('loadedmetadata',ready,{once:true});
 }
-async function openAsset(assetId,{at=null}={}) {
+async function openAsset(assetId,{at=null,endAt=null}={}) {
   closeDrawer(); state.drawerAsset=null;
   const backdrop=document.createElement('div'); backdrop.className='drawer-backdrop'; backdrop.id='drawerBackdrop';
   const drawerOpener=document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -419,7 +438,7 @@ async function openAsset(assetId,{at=null}={}) {
   inner.innerHTML= summary ? drawerShell(summary,{}) : '<div class="loading">Opening media…</div>';
   if(summary) wireDrawer(summary);
   drawer.focus?.(); $('#drawerClose')?.focus();
-  try { const detail=await api(`/api/assets/${encodeURIComponent(assetId)}/detail`); if(!drawer.isConnected)return; state.drawerAsset=detail; paintDrawer(detail,{videoReady:false}); if(at!==null){await loadMediaDetail(assetId);seekDrawerPlayer(Number(at));} } catch(e) { inner.innerHTML=`<div class="form-error">${esc(e.message)}</div>`; }
+  try { const detail=await api(`/api/assets/${encodeURIComponent(assetId)}/detail`); if(!drawer.isConnected)return; state.drawerAsset=detail; paintDrawer(detail,{videoReady:false}); if(at!==null){await loadMediaDetail(assetId);seekDrawerPlayer(Number(at),endAt);} } catch(e) { inner.innerHTML=`<div class="form-error">${esc(e.message)}</div>`; }
 }
 async function loadMediaDetail(assetId) {
   const drawer=$('#assetDrawer'); if(!drawer||state.loadingMedia===assetId)return; state.loadingMedia=assetId;
@@ -483,7 +502,7 @@ async function actionRequest(target) {
     else if(action==='prepare-run'){const p=state.activeProject;if(!p)return;const plan=await api(`/api/projects/${encodeURIComponent(p.id)}/plan`,{method:'POST',body:{}});openPreparePlan(plan);}
     else if(action==='launch-project-start')await launchProject(state.projectConfigPath||'');
     else if(action==='stop-run'){if(!state.activeRun)return;const run=await api(`/api/runs/${encodeURIComponent(state.activeRun.id)}`,{method:'DELETE'});state.activeRun=run;renderRunPanel();if(state.activeRun.status==='cancelled')toast('Stopping the director task…');}
-    else if(action==='open-run-log')openRunLog();
+    else if(action==='open-run-log')openRunLog(); else if(action==='open-run-results')await openRunResults(target.dataset.runId); else if(action==='seek-source'){await previewSourceRange(target.dataset.path,Number(target.dataset.start),Number(target.dataset.end));}
     else if(action==='search-page'){state.searchPage=Math.max(1,Number(target.dataset.page));await runSearch(state.searchQuery,{page:state.searchPage});window.scrollTo({top:0,behavior:'smooth'});}
     else if(action==='clear-search-filters'){state.kind=undefined;state.tag=undefined;state.status=undefined;await runSearch(state.searchQuery,{page:1});}
     else if(action==='selection-new-project'){state.selected=new Set((state.selectionAssets||[]).map(a=>a.id));openProjectPicker('selection');}

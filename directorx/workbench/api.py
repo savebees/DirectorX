@@ -1029,6 +1029,24 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     raise KeyError("Final video is no longer available")
                 self._file_response(video_path, "video/mp4")
                 return
+            if method == "GET" and len(parts) == 4 and parts[3] == "results":
+                self._json(wb.tasks.result(parts[2]))
+                return
+            if method == "GET" and len(parts) == 5 and parts[3] == "artifacts":
+                relative = unquote(parts[4])
+                artifact_path = wb.tasks.safe_artifact(parts[2], relative)
+                mime = (
+                    "video/mp4"
+                    if relative == "final.mp4"
+                    else "text/plain; charset=utf-8"
+                    if relative.endswith(".srt")
+                    else "application/json; charset=utf-8"
+                )
+                if mime.startswith("application/json"):
+                    self._json(json.loads(artifact_path.read_text(encoding="utf-8")))
+                else:
+                    self._file_response(artifact_path, mime)
+                return
             if method == "DELETE" and len(parts) == 3:
                 self._json(wb.tasks.stop(parts[2]))
                 return

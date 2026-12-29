@@ -1038,6 +1038,14 @@ class DirectorWorkflow:
         revision_dir.mkdir(parents=True)
         if count == 1:
             self._save_original_artifacts(revision_dir.parent / "00-original")
+            original_dir = revision_dir.parent / "00-original"
+            for filename in ("storyboard.json", "timeline.json", "grounding.json"):
+                source = self.artifacts_dir / filename
+                if source.is_file():
+                    shutil.copy2(source, original_dir / filename)
+            (original_dir / "review.json").write_text(
+                report.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
         if "grounding" in targets_ordered:
             feedback = " ".join(
                 issue.description.strip()
