@@ -395,24 +395,10 @@ class MediaAIOperations:
         else:
             observations.append("still image")
         annotations = library._read_collection(asset.id)
-        # Read sibling subtitles/descriptions as context for this pass. Keep
-        # original tags/notes untouched until a human saves them.
-        srt = asset.path.with_suffix(".srt")
-        if srt.is_file() and not annotations.transcripts:
-            raw = srt.read_text(encoding="utf-8-sig", errors="replace")
-            from .metadata import _srt_text
-
-            cleaned = _srt_text(raw)
-            if cleaned:
-                library._append_transcript(
-                    asset.id, str(srt), cleaned, _split_terms(cleaned)
-                )
-                annotations = annotations.model_copy(
-                    update={
-                        "transcripts": [cleaned],
-                        "transcript_terms": _split_terms(cleaned),
-                    }
-                )
+        # Reconcile timed subtitle portions on every analysis pass so a newly
+        # added SRT/VTT gets the same cue index whether analysis or refresh ran.
+        library._collect_transcript_sidecar(asset)
+        annotations = library._read_collection(asset.id)
         sidecar_tags, sidecar_notes = _sidecar_annotations(asset.path)
         # A unique loose Markdown shot-card belongs to one folder primary asset;
         # avoid copying its labels onto every unrelated sibling clip.

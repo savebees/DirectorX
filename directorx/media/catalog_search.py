@@ -55,23 +55,15 @@ def search_catalog(
             "EXISTS (SELECT 1 FROM json_each(a.tags_json) WHERE value=? COLLATE NOCASE)"
         )
         params.append(tag)
-    # Visible evidence condition ranks before page/limit. Plain multi-word
-    # queries require the literal phrase; tag/note tokens are normalized as an
-    # exact set, so `only-first` still finds that label without treating two
-    # unrelated word matches elsewhere as a successful search.
-    evidence: list[str] = []
+    # Candidate scope must be conservative (may include punctuation-split
+    # phrases); the UI and library apply exact normalized per-field evidence
+    # before showing a match. Never rely on OR-token ranking as evidence.
+    evidence = []
     evidence_params: list[object] = []
     for col in ("f.title", "f.tags", "f.notes", "f.transcript", "f.extra"):
-        evidence.append(
-            "(" + " AND ".join(f"instr(lower({col}), ?) > 0" for _ in terms) + ")"
-        )
+        evidence.append(" AND ".join(f"instr(lower({col}), ?) > 0" for _ in terms))
         evidence_params.extend(terms)
-    tag_clause = " AND ".join("instr(lower(a.tags_json), ?) > 0" for _ in terms)
-    note_clause = " AND ".join("instr(lower(a.notes_json), ?) > 0" for _ in terms)
-    evidence_sql = (
-        "(" + " OR ".join(evidence) + f") OR ({tag_clause}) OR ({note_clause})"
-    )
-    evidence_params.extend([term for term in terms] + [term for term in terms])
+    evidence_sql = "(" + " OR ".join(evidence) + ")"
     filter_sql = "".join(" AND " + item for item in filters)
     with library._connect() as db:
         db.execute("DROP TABLE IF EXISTS temp.search_ranked")

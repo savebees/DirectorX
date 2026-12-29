@@ -242,18 +242,7 @@ class MediaDirectoryOperations:
                 """,
                 payload,
             )
-            connection.execute("DELETE FROM assets_fts WHERE id = ?", (asset.id,))
-            connection.execute(
-                "INSERT INTO assets_fts VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    asset.id,
-                    asset.title,
-                    " ".join(asset.tags),
-                    " ".join(asset.notes),
-                    self._transcript_text(asset.id),
-                    self._extra_text(asset.id),
-                ),
-            )
+        self._reindex_fts(asset.id)
 
     def _transcript_text(self, asset_id: str) -> str:
         path = self._collection_path(asset_id, "transcripts.jsonl")
@@ -306,26 +295,38 @@ class MediaDirectoryOperations:
         return " ".join(parts)
 
     def _reindex_fts(self, asset_id: str) -> None:
+        """Rebuild one FTS row from catalog metadata plus collection text."""
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT title, tags_json, notes_json FROM assets WHERE id = ?",
-                (asset_id,),
+                "SELECT * FROM assets WHERE id = ?", (asset_id,)
             ).fetchone()
             if row is None:
                 return
-            connection.execute("DELETE FROM assets_fts WHERE id = ?", (asset_id,))
+            asset = self._row_to_asset(row, refresh_status=False)
             collection = self._read_collection(asset_id)
+            connection.execute("DELETE FROM assets_fts WHERE id = ?", (asset_id,))
             connection.execute(
                 "INSERT INTO assets_fts VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     asset_id,
-                    row["title"],
-                    " ".join(json.loads(row["tags_json"] or "[]")),
-                    " ".join(json.loads(row["notes_json"] or "[]")),
-                    self._transcript_text(asset_id),
-                    " ".join((*collection.note_terms, self._extra_text(asset_id))),
+                    asset.title,
+                    " ".join(asset.tags),
+                    " ".join(asset.notes),
+                    " ".join(collection.transcripts),
+                    " ".join(
+                        (
+                            *collection.transcript_terms,
+                            *collection.note_terms,
+                            self._extra_text(asset_id),
+                        )
+                    ),
                 ),
             )
+
+    def _rebuild_asset_index(self, asset_id: str) -> None:
+        """Reconstruct cue rows and FTS from persisted catalog/collection data."""
+        self._recache_subtitle_cues(asset_id)
+        self._reindex_fts(asset_id)
 
     def _collection_dir(self, asset_id: str) -> Path:
         return self.root / ".directorx" / "assets" / asset_id
@@ -339,6 +340,8 @@ class MediaDirectoryOperations:
 
         transcript_path = self._collection_path(asset_id, "transcripts.jsonl")
         if not transcript_path.is_file():
+            with self._connect() as db:
+                db.execute("DELETE FROM subtitle_cues WHERE asset_id=?", (asset_id,))
             return
         rows: list[tuple[object, ...]] = []
         for line in transcript_path.read_text(encoding="utf-8").splitlines():

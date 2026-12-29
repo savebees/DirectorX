@@ -595,3 +595,107 @@ def test_media_cli_attaches_scene_and_object_metadata_for_search(
     hits = library.search("traffic")
     assert hits and hits[0].asset.id == assets[0].id
     assert len(hits[0].matched_scene_ids) == 2
+
+
+def test_subtitle_sidecars_are_consistently_indexed_on_add_scan_refresh_and_rebuild(
+    tmp_path: Path, monkeypatch
+) -> None:
+    library = MediaLibrary(tmp_path / "media")
+    video = _video(library.root / "videos" / "scene.mp4")
+    srt = video.with_suffix(".srt")
+    srt.write_text(
+        "1\n00:00:00,200 --> 00:00:01,000\nFirst <b>lantern</b> phrase\n\n"
+        "2\n00:00:01,200 --> 00:00:01,900\nSecond quiet harbor\n"
+    )
+    vtt = video.with_suffix(".vtt")
+    vtt.write_text("WEBVTT\n\n00:00.100 --> 00:00.800\nA separate tide note\n")
+    asset = library.add(video)
+    cues = library.subtitle_cues(asset.id)
+    assert [(c["start_s"], c["end_s"], c["text"]) for c in cues] == [
+        (0.1, 0.8, "A separate tide note"),
+        (0.2, 1.0, "First lantern phrase"),
+        (1.2, 1.9, "Second quiet harbor"),
+    ]
+    assert library.search("lantern")[0].asset.id == asset.id
+    assert "transcript" in library.search("lantern")[0].matched_by
+    assert len(library._read_collection(asset.id).transcripts) == 2
+    library.refresh()
+    library.refresh()
+    assert len(library._read_collection(asset.id).transcripts) == 2
+    assert len(library.subtitle_cues(asset.id)) == 3
+    # A later VTT-only asset is found on refresh without reprocessing all files.
+    late = _video(library.root / "videos" / "late.mp4")
+    late_vtt = late.with_suffix(".vtt")
+    late_vtt.write_text("WEBVTT\n\n00:00.500 --> 00:00.900\nArriving ferry\n")
+    late_asset = next(
+        item for item in library.scan(late.parent) if item.path == late.resolve()
+    )
+    assert any(
+        c["text"] == "Arriving ferry" for c in library.subtitle_cues(late_asset.id)
+    )
+    assert library.search("Arriving ferry")[0].asset.id == late_asset.id
+    # Revising timing/text replaces only that source's previous cues.
+    srt.write_text("1\n00:00:00,400 --> 00:00:01,100\nChanged lighthouse line\n")
+    library.refresh()
+    current = library.subtitle_cues(asset.id)
+    assert any(
+        c["text"] == "Changed lighthouse line" and c["start_s"] == 0.4 for c in current
+    )
+    assert all("lantern" not in c["text"] for c in current)
+    assert library.search("lantern") == []
+    assert len(library._read_collection(asset.id).transcripts) == 2
+    # Removing a sidecar makes refresh drop its stale searchable cues.
+    srt.unlink()
+    vtt.unlink()
+    library.refresh()
+    assert library.subtitle_cues(asset.id) == []
+    assert library.search("lighthouse") == []
+    assert len(library._read_collection(asset.id).transcripts) == 0
+
+
+def test_refresh_rebuilds_old_ai_note_terms_without_inventing_human_notes_or_tags(
+    tmp_path: Path,
+) -> None:
+    library = MediaLibrary(tmp_path / "media")
+    _video(library.root / "videos" / "archive.mp4")
+    asset = library.scan()[0]
+    artifact = library._collection_dir(asset.id)
+    artifact.mkdir(parents=True, exist_ok=True)
+    (artifact / "note-terms.json").write_text(
+        json.dumps(["archival-ember", "old phrase"])
+    )
+    (artifact / "scenes.jsonl").write_text(
+        json.dumps(
+            {"scene_id": "old", "caption": "Bridge in mist", "tags": ["misty-bridge"]}
+        )
+        + "\n"
+    )
+    # Simulate an old catalog row with stale FTS missing collections.
+    with library._connect() as db:
+        db.execute("DELETE FROM assets_fts WHERE id=?", (asset.id,))
+        db.execute(
+            "INSERT INTO assets_fts VALUES (?,?,?,?,?,?)",
+            (asset.id, asset.title, "", "", "", ""),
+        )
+    # Old catalog rows can retain an indexed `description` term. Refresh must
+    # rebuild from the stored note terms rather than leaving parts stale; we
+    # deliberately seed only this alias so it cannot be found via literal text.
+    with library._connect() as db:
+        db.execute("DELETE FROM assets_fts")
+        db.execute(
+            "INSERT INTO assets_fts VALUES (?,?,?,?,?,?)",
+            (asset.id, asset.title, "", "", "", "stale-alias-only"),
+        )
+    assert library.search("stale-alias-only") == []
+    refreshed = library.refresh()
+    assert refreshed[0].notes == [] and refreshed[0].tags == []
+    # A hyphenated alias is searchable as a literal normalized phrase, while
+    # separate words must occur together on that same note term, not from two
+    # rows (`archival`/`ember` and `old`/`phrase`).
+    hit = library.search("archival")
+    assert hit and hit[0].asset.id == asset.id and "old" not in hit[0].matched_terms
+    assert library.search("misty-bridge")[0].asset.id == asset.id
+    assert library.search("archival-ember old") == []
+    assert library.search("old phrase")[0].asset.id == asset.id
+    library.apply_schema()
+    assert library.get(asset.id).notes == [] and library.get(asset.id).tags == []

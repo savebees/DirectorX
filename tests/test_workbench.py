@@ -972,3 +972,101 @@ def test_project_plan_passes_only_clip_sources_and_records_time_windows(
     assert wb.tasks._pending_ranges(videos) == [
         {"path": str(video.path), "start_s": 3.0, "end_s": 8.0}
     ]
+
+
+def test_workbench_and_library_subtitle_refresh_use_identical_cue_evidence(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from directorx.workbench import MediaWorkbench
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    path = wb.library.root / "videos" / "sidecars.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10:duration=3",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+    )
+    path.with_suffix(".srt").write_text(
+        "1\n00:00:00,200 --> 00:00:00,800\nA <i>glowing</i> harbor\n\n"
+        "2\n00:00:01,000 --> 00:00:01,700\nQuiet morning ferry\n"
+    )
+    path.with_suffix(".vtt").write_text(
+        "WEBVTT\n\n00:00.300 --> 00:00.900\nAnother dock note\n"
+    )
+    asset = wb.library.add(path)
+    assert len(wb.library.subtitle_cues(asset.id)) == 3
+    for query in (
+        "glowing harbor",
+        "ferry",
+        "dock note",
+        "glowing ferry",
+        "harbor morning",
+    ):
+        web, lib = wb.search(query), wb.library.search(query)
+        assert [hit["id"] for hit in web["hits"]] == [hit.asset.id for hit in lib]
+    assert wb.search("glowing harbor")["cue_total"] == 1
+    assert wb.search("glowing ferry")["cue_total"] == 0
+    assert wb.search("glowing ferry")["hits"] == []
+
+    def timing():
+        return [
+            (c["start_s"], c["end_s"], c["text"])
+            for c in wb.library.subtitle_cues(asset.id)
+        ]
+
+    original = timing()
+    wb.refresh()
+    wb.refresh()
+    assert timing() == original
+    assert wb.search("glowing harbor")["hits"][0]["id"] == asset.id
+    assert len(wb.library._read_collection(asset.id).transcripts) == 2
+    # Sidecars appearing after initial lookup are repaired by refresh, and
+    # removing both drops stale cue hits rather than retaining removed text.
+    path.with_suffix(".srt").unlink()
+    path.with_suffix(".vtt").unlink()
+    wb.refresh()
+    assert wb.search("glowing harbor")["hits"] == []
+    assert wb.search("dock note")["cue_total"] == 0
+
+
+def test_refresh_restores_indexed_notes_and_scene_context_without_duplicating_them(
+    tmp_path: Path,
+) -> None:
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb, "old-index")
+    wb.library._write_asset(asset)
+    collection = wb.library._collection_dir(asset.id)
+    collection.mkdir(parents=True, exist_ok=True)
+    (collection / "note-terms.json").write_text('["cobalt-ember", "harbor glow"]')
+    (collection / "scenes.jsonl").write_text(
+        '{"scene_id":"s1","caption":"A crane by the quay","tags":["quayside"]}\n'
+    )
+    with wb.library._connect() as db:
+        db.execute("DELETE FROM assets_fts WHERE id=?", (asset.id,))
+        db.execute(
+            "INSERT INTO assets_fts VALUES (?,?,?,?,?,?)",
+            (asset.id, asset.title, "", "", "", ""),
+        )
+    wb.refresh()
+    assert any(hit["id"] == asset.id for hit in wb.search("cobalt-ember")["hits"])
+    assert any(hit["id"] == asset.id for hit in wb.search("harbor glow")["hits"])
+    assert any(hit["id"] == asset.id for hit in wb.search("quayside")["hits"])
+    assert not any(hit["id"] == asset.id for hit in wb.search("cobalt winter")["hits"])
+    assert wb.search("crane by the quay")["hits"][0]["title"] == "old-index"
+    wb.refresh()
+    saved = wb.asset_detail(asset.id)
+    assert (
+        saved["title"] == "old-index" and saved["tags"] == [] and saved["notes"] == []
+    )

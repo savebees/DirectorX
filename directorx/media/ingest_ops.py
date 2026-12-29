@@ -12,6 +12,7 @@ from .models import (
     AssetStatus,
     ImportReport,
     MediaAsset,
+    MediaCollection,
     MediaImportError,
     MediaKind,
     MediaSearchHit,
@@ -174,7 +175,8 @@ class MediaIngestOperations:
             created_at=created_at,
         )
         self._write_asset(asset)
-        return asset
+        self._collect_transcript_sidecar(self._asset_for_key(identifier) or asset)
+        return self._asset_for_key(identifier) or asset
 
     def add(
         self,
@@ -400,18 +402,7 @@ class MediaIngestOperations:
                 """,
                 payload,
             )
-            connection.execute("DELETE FROM assets_fts WHERE id = ?", (asset.id,))
-            connection.execute(
-                "INSERT INTO assets_fts VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    asset.id,
-                    asset.title,
-                    " ".join(asset.tags),
-                    " ".join(asset.notes),
-                    self._transcript_text(asset.id),
-                    self._extra_text(asset.id),
-                ),
-            )
+        self._reindex_fts(asset.id)
         return asset
 
     def _import_external_to_folder(self, source: Path, folder: str) -> MediaAsset:
@@ -430,6 +421,32 @@ class MediaIngestOperations:
         if not destination.exists():
             shutil.copy2(source, destination)
         return self.add(destination)
+
+    @staticmethod
+    def _search_evidence_text(
+        asset: MediaAsset,
+        collection: MediaCollection,
+        *,
+        transcript: str,
+        extra: str,
+    ) -> list[str]:
+        """One evidence rule for library and workbench text search.
+
+        Each field or alias must contain all query terms itself. Terms from
+        separate subtitle cues, notes, or tags must not be combined.
+        """
+        fields = [
+            asset.title,
+            extra,
+            *asset.tags,
+            *asset.notes,
+            *collection.note_terms,
+        ]
+        # A segmented subtitle uses individual cues as evidence. Unsegmented
+        # text transcripts have no cue timings and remain a single field.
+        if not collection.transcript_terms:
+            fields.append(transcript)
+        return fields
 
     def list_assets(
         self,
@@ -536,6 +553,28 @@ class MediaIngestOperations:
             ).casefold()
             candidate_tokens = _tokens(searchable)
             matched_terms = sorted(query_tokens & candidate_tokens)
+            # Scene labels and subtitle/note terms are searchable evidence even
+            # when they are not literal catalog notes. FTS rows are rebuilt
+            # from the same collection, so OR candidates are gated by a true
+            # all-term match in one normalized field, not across fields.
+            # Tag and note-term aliases are phrase lists: every query token
+            # for a hyphenated phrase must be in the same single alias, never
+            # borrowed from another note or from a scene caption.
+            # A field is one title, one note, or one subtitle cue. Never join
+            # separate subtitle cues or unrelated notes into a synthetic hit.
+            cues = self.subtitle_cues(asset.id) if transcript else []
+            evidence_fields = self._search_evidence_text(
+                asset,
+                collection,
+                transcript=transcript,
+                extra=self._extra_text(asset.id),
+            ) + [str(cue["text"]) for cue in cues]
+            if not any(
+                all(term in _tokens(field) for term in lexical_terms)
+                for field in evidence_fields
+                if field.strip()
+            ):
+                continue
             matched_by: list[str] = []
             score = 0.0
             if any(phrase in tag.casefold() for tag in asset.tags):
@@ -634,8 +673,18 @@ class MediaIngestOperations:
         return updated
 
     def refresh(self) -> list[MediaAsset]:
-        offline = self.list_assets(refresh=True)
-        return offline
+        """Refresh availability and reconcile derived indexes without rewriting edits.
+
+        Sidecars are re-read by their original path, so search and subtitle
+        timing can be repaired after a restart or an upgrade. Existing catalog
+        titles, tags and notes are not replaced; no paid model is called.
+        """
+        assets = self.list_assets(refresh=True)
+        for asset in assets:
+            if asset.status == "available":
+                self._reconcile_sidecars(asset)
+            self._rebuild_asset_index(asset.id)
+        return assets
 
     def remove(self, asset_id: str, *, delete_file: bool = False) -> MediaAsset:
         asset = self.get(asset_id)

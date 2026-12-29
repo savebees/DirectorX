@@ -55,6 +55,21 @@ def _split_terms(text: str) -> list[str]:
     return [piece.casefold() for piece in re.split(r"[,\s;，；]+", text) if piece]
 
 
+def _transcript_sidecar_paths(media_path: Path) -> list[Path]:
+    """Return existing matching SRT/VTT sidecars without scanning directories."""
+    candidates: list[Path] = []
+    names = [
+        media_path.with_suffix(".srt"),
+        media_path.with_suffix(".vtt"),
+        media_path.with_name(media_path.name + ".srt"),
+        media_path.with_name(media_path.name + ".vtt"),
+    ]
+    for candidate in dict.fromkeys(names):
+        if candidate.is_file() and candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
 def _srt_text(raw: str) -> str:
     lines = []
     for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):

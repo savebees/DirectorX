@@ -483,27 +483,29 @@ class MediaWorkbench:
                         set(existing_hits[cue["asset_id"]].matched_by)
                     )
             payload = []
+            from directorx.media.metadata import _tokens
+
             for hit in result["hits"]:
                 item = self._assets_payload([hit.asset])[0]
-                fields = " ".join(
-                    (
-                        hit.asset.title,
-                        *hit.asset.tags,
-                        *hit.asset.notes,
-                        self.library._transcript_text(hit.asset.id),
-                        self.library._extra_text(hit.asset.id),
-                        " ".join(
-                            self.library._read_collection(hit.asset.id).note_terms
-                        ),
-                    )
-                ).casefold()
-                # Check exact words (hyphenated tags count as one normalized
-                # label). Broad FTS candidates must not show unrelated clips.
-                literal = query.casefold()
-                tags = {tag.casefold() for tag in hit.asset.tags}
+                # Workbench and library share the same normalized per-field
+                # evidence rule. OR-ranked FTS hits that bridge fields are not
+                # shown as matches, and legitimate subtitle aliases get labels.
+                collection = self.library._read_collection(hit.asset.id)
                 terms = query_terms(query)
-                if literal not in fields and not all(
-                    term.casefold() in " ".join(tags) for term in terms
+                cues = self.library.subtitle_cues(hit.asset.id)
+                transcript = self.library._transcript_text(hit.asset.id)
+                evidence_fields = self.library._search_evidence_text(
+                    hit.asset,
+                    collection,
+                    transcript=transcript,
+                    extra=self.library._extra_text(hit.asset.id),
+                ) + [str(cue["text"]) for cue in cues]
+                # Scene labels are extra indexed evidence, not human notes.
+                evidence_fields.append(self.library._extra_text(hit.asset.id))
+                if not any(
+                    all(term.casefold() in _tokens(field) for term in terms)
+                    for field in evidence_fields
+                    if field.strip()
                 ):
                     continue
                 evidence = {

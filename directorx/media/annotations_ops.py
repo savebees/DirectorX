@@ -98,13 +98,71 @@ class MediaAnnotationOperations:
             self._collect_transcript_sidecar(asset)
         return applied_count
 
-    def _collect_transcript_sidecar(self, asset: MediaAsset) -> None:
-        for candidate in (
-            asset.path.with_suffix(".srt"),
-            asset.path.with_suffix(".vtt"),
-        ):
-            if candidate.is_file():
-                self.associate_subtitle(asset.id, candidate)
+    def _collect_transcript_sidecar(self, asset: MediaAsset) -> list[str]:
+        """Import all currently readable sidecars for one cataloged media.
+
+        This is deliberately source-driven and idempotent: unchanged files are
+        compared by parsed text/cues instead of appended as duplicate chunks.
+        """
+        from .metadata import _transcript_sidecar_paths
+
+        changed: list[str] = []
+        for candidate in _transcript_sidecar_paths(asset.path):
+            tracked = self._collection_path(asset.id, "transcripts.jsonl")
+            before = tracked.read_text(encoding="utf-8") if tracked.is_file() else ""
+            self.associate_subtitle(asset.id, candidate)
+            after = tracked.read_text(encoding="utf-8") if tracked.is_file() else ""
+            if before != after:
+                changed.append(str(candidate))
+        return changed
+
+    def _reconcile_sidecars(self, asset: MediaAsset) -> None:
+        """Re-read tracked sidecar paths, pruning imports that no longer exist."""
+        from .metadata import _transcript_sidecar_paths
+
+        current = {
+            str(path.resolve()) for path in _transcript_sidecar_paths(asset.path)
+        }
+        tracked = self._collection_path(asset.id, "transcripts.jsonl")
+        if tracked.is_file():
+            kept = []
+            for line in tracked.read_text(encoding="utf-8").splitlines():
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    kept.append(line)
+                    continue
+                source = str(item.get("source", "")) if isinstance(item, dict) else ""
+                is_sidecar = source.lower().endswith(
+                    (".srt", ".vtt")
+                ) and not source.startswith("clip:")
+                if (
+                    is_sidecar
+                    and source != str(asset.path.resolve())
+                    and source not in current
+                ):
+                    continue
+                kept.append(line)
+            tracked.write_text(
+                "\n".join(kept) + ("\n" if kept else ""), encoding="utf-8"
+            )
+        # transcript.txt is a derived view; stale removed sidecars must leave it.
+        display = []
+        if tracked.is_file():
+            for line in tracked.read_text(encoding="utf-8").splitlines():
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    display.append(item["text"].strip())
+        if tracked.is_file():
+            self._collection_path(asset.id, "transcript.txt").write_text(
+                "\n".join(part for part in display if part)
+                + ("\n" if any(display) else ""),
+                encoding="utf-8",
+            )
+        self._collect_transcript_sidecar(asset)
 
     def _append_transcript(
         self,
@@ -114,7 +172,7 @@ class MediaAnnotationOperations:
         terms: list[str] | None = None,
         *,
         cues: list[SubtitleCue] | None = None,
-    ) -> None:
+    ) -> bool:
         directory = self._collection_dir(asset_id)
         directory.mkdir(parents=True, exist_ok=True)
         line_path = directory / "transcripts.jsonl"
@@ -132,9 +190,25 @@ class MediaAnnotationOperations:
             else []
         )
         if line in lines:
-            return
-        with line_path.open("a", encoding="utf-8") as stream:
-            stream.write(line + "\n")
+            return False
+        # Reimporting a revised SRT/VTT replaces the old parsed cues for the
+        # same attached source rather than appending the obsolete text again.
+        # Manual/text transcripts from other sources remain independent.
+        if cues is not None and source.lower().endswith((".srt", ".vtt")):
+            kept = []
+            for old in lines:
+                try:
+                    item = json.loads(old)
+                except json.JSONDecodeError:
+                    kept.append(old)
+                    continue
+                if not isinstance(item, dict) or item.get("source") != source:
+                    kept.append(old)
+            lines = kept
+            line_path.write_text("\n".join([*lines, line]) + "\n", encoding="utf-8")
+        else:
+            with line_path.open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
         text_path = directory / "transcript.txt"
         existing = text_path.read_text(encoding="utf-8") if text_path.is_file() else ""
         if text.strip() and text.strip() not in existing:
@@ -142,9 +216,10 @@ class MediaAnnotationOperations:
                 if existing and not existing.endswith("\n"):
                     stream.write("\n")
                 stream.write(text.strip() + "\n")
-        if source.lower().endswith((".srt", ".vtt")):
+        if source.lower().endswith((".srt", ".vtt")) or cues is not None:
             self._recache_subtitle_cues(asset_id)
         self._reindex_fts(asset_id)
+        return True
 
     def associate_subtitle(
         self,
