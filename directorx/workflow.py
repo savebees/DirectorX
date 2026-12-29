@@ -4,7 +4,7 @@ import json
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
@@ -68,6 +68,7 @@ class WorkflowState(TypedDict, total=False):
     revision_targets: Annotated[list[str], _last_value]
     revision_kinds: Annotated[list[str], _last_value]
     allowed_source_videos: list[str]
+    allowed_source_ranges: list[dict[str, Any]] | None
 
 
 _STAGE_ARTIFACTS: dict[str, tuple[str, ...]] = {
@@ -186,6 +187,7 @@ class DirectorWorkflow:
         music_track: str | None = None,
         resume: bool = False,
         allowed_source_videos: Sequence[Path] | None = None,
+        allowed_source_ranges: Sequence[dict[str, Any]] | None = None,
     ) -> WorkflowState:
         if (
             not project_id.strip()
@@ -200,6 +202,19 @@ class DirectorWorkflow:
             if allowed_source_videos is not None
             else None
         )
+        pinned_ranges = self._normalize_source_ranges(
+            allowed_source_ranges, pinned_sources
+        )
+        from hashlib import sha256
+
+        preexisting = (
+            [str(path) for path in self._normalize_video_paths(video_path)]
+            if video_path is not None
+            else []
+        )
+        preexisting_fingerprints = {
+            path: sha256(Path(path).read_bytes()).hexdigest() for path in preexisting
+        }
         if self.checkpoint_path is None:
             if resume:
                 raise ValueError("Resume requires a checkpoint path")
@@ -219,6 +234,19 @@ class DirectorWorkflow:
                         "Pinned source videos must include every run source"
                     )
                 initial["allowed_source_videos"] = pinned_sources
+                if pinned_ranges is not None:
+                    initial["allowed_source_ranges"] = pinned_ranges
+            elif preexisting:
+                # Existing externally-hosted source clips are already trimmed.
+                initial["allowed_source_ranges"] = [
+                    {
+                        "path": path,
+                        "start_s": 0.0,
+                        "end_s": 300.0,
+                        "fingerprint": preexisting_fingerprints[path],
+                    }
+                    for path in initial["video_paths"]
+                ]
             state = await self.build_graph().ainvoke(initial, config=config)
             return self._normalize_state(state)
 
@@ -258,10 +286,18 @@ class DirectorWorkflow:
                         "Resume requires the original allowed source videos"
                     )
                 pinned_sources = pinned_sources or previous_policy or None
+                previous_ranges = previous_values.get("allowed_source_ranges")
+                if pinned_ranges is not None and pinned_ranges != previous_ranges:
+                    raise ValueError("Resume requires the original source ranges")
+                pinned_ranges = (
+                    pinned_ranges if pinned_ranges is not None else previous_ranges
+                )
                 self._ensure_project_memory(project_id, inputs[1], inputs[2])
                 initial = self._initial_state(project_id, *inputs)
                 if pinned_sources:
                     initial["allowed_source_videos"] = pinned_sources
+                if pinned_ranges is not None:
+                    initial["allowed_source_ranges"] = pinned_ranges
                 initial["statuses"] = dict(previous_values.get("statuses", {}))
                 initial["artifacts"] = dict(
                     previous_values.get("artifacts", initial["artifacts"])
@@ -311,8 +347,33 @@ class DirectorWorkflow:
                         "Pinned source videos must include every run source"
                     )
                 initial["allowed_source_videos"] = pinned_sources
+                if pinned_ranges is not None:
+                    initial["allowed_source_ranges"] = pinned_ranges
             state = await graph.ainvoke(initial, config=config)
             return self._normalize_state(state)
+
+    @classmethod
+    def _normalize_source_ranges(
+        cls, ranges: Sequence[dict[str, Any]] | None, pinned_sources: list[str] | None
+    ) -> list[dict[str, Any]] | None:
+        if ranges is None:
+            return None
+        if not pinned_sources:
+            raise ValueError("Source ranges require a pinned allowed source video")
+        result = []
+        for item in ranges:
+            if not isinstance(item, dict):
+                raise ValueError("Source range must include path, start_s, end_s")
+            path = str(Path(str(item["path"])).expanduser().resolve())
+            if path not in pinned_sources:
+                raise ValueError("A source range must refer to a pinned source video")
+            start_s, end_s = float(item["start_s"]), float(item["end_s"])
+            if start_s < 0 or end_s <= start_s:
+                raise ValueError(
+                    "A source range must have a nonnegative start before its end"
+                )
+            result.append({"path": path, "start_s": start_s, "end_s": end_s})
+        return result
 
     @classmethod
     def _normalize_video_paths(cls, video_path: Path | Sequence[Path]) -> list[Path]:
@@ -462,16 +523,20 @@ class DirectorWorkflow:
             [ArtifactRef(name="source-video", path=path) for path in video_paths],
             "A searchable video index and story summary.",
         )
+        # Range windows are an internal footage-input instruction, distinct
+        # from user prose constraints. Reference the policy exactly once; every
+        # range already belongs to the pinned allowed sources.
         result = await self.director.run_footage_task(
             task,
             video_paths,
             self.artifacts_dir,
         )
         if result.status == "completed" and state.get("allowed_source_videos"):
+            policy = {"allowed_source_videos": state["allowed_source_videos"]}
+            if state.get("allowed_source_ranges") is not None:
+                policy["allowed_source_ranges"] = state["allowed_source_ranges"]
             (self.artifacts_dir / "source-policy.json").write_text(
-                json.dumps({"allowed_source_videos": state["allowed_source_videos"]})
-                + "\n",
-                encoding="utf-8",
+                json.dumps(policy) + "\n", encoding="utf-8"
             )
         return self._record(state, "footage", result)
 

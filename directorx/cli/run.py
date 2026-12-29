@@ -11,6 +11,39 @@ from directorx.media import MediaLibrary
 from directorx.workflow import DirectorWorkflow
 
 
+def _source_ranges(args: argparse.Namespace) -> list[dict[str, object]] | None:
+    """Parse each START:END with the allowed source it follows on the CLI."""
+    if not args.clip_range:
+        return None
+    result: list[dict[str, object]] = []
+    for item in args.clip_range:
+        if item.startswith("@"):
+            path, raw = item[1:].split(":", 1)
+            lo, hi = (float(value) for value in raw.split(":", 1))
+            candidate = Path(path).expanduser().resolve()
+            if not any(
+                Path(source).expanduser().resolve() == candidate
+                for source in args.allowed_source or []
+            ):
+                raise ValueError("Clip range path must be in --allowed-source")
+            result.append(
+                {"path": str(candidate), "start_s": lo, "end_s": hi, "using_clip": True}
+            )
+        else:
+            lo, hi = (float(value) for value in item.split(":", 1))
+            if not args.allowed_source:
+                raise ValueError("Clip range needs a preceding --allowed-source")
+            result.append(
+                {
+                    "path": str(Path(args.allowed_source[-1]).expanduser().resolve()),
+                    "start_s": lo,
+                    "end_s": hi,
+                    "using_clip": True,
+                }
+            )
+    return result
+
+
 async def _run(args: argparse.Namespace) -> None:
     config = AppConfig.load(args.config)
     artifacts_dir = config.resolve(config.paths.artifacts_dir)
@@ -52,6 +85,7 @@ async def _run(args: argparse.Namespace) -> None:
         music_track=args.music_track,
         resume=args.resume,
         allowed_source_videos=args.allowed_source,
+        allowed_source_ranges=_source_ranges(args),
     )
     print(f"PROJECT_ID={state['project_id']}")
     print(f"CURRENT_STAGE={state.get('current_stage', '')}")
@@ -82,6 +116,16 @@ def parser() -> argparse.ArgumentParser:
     brief.add_argument("--brief")
     brief.add_argument("--brief-file", type=Path)
     value.add_argument("--project-id")
+    value.add_argument(
+        "--clip-range",
+        action="append",
+        default=None,
+        help=(
+            "Apply a clip source range to the nearest preceding --allowed-source: "
+            "START:END seconds. Used for project-bin clip views, without changing "
+            "the original source paths."
+        ),
+    )
     value.add_argument(
         "--allowed-source",
         action="append",

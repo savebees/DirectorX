@@ -5,6 +5,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from directorx.core.models import (
     DialogueLine,
     Keyframe,
@@ -461,3 +463,105 @@ def test_replacing_a_same_name_video_invalidates_the_cache(tmp_path: Path) -> No
     assert second.video_path == video.resolve()
     assert second.source_fingerprint != first.source_fingerprint
     assert second.duration_s > first.duration_s
+
+
+def test_clip_index_uses_bounded_analysis_proxy_and_original_source_coordinates(
+    tmp_path: Path,
+) -> None:
+    # Build small distinct clips from the synthetic source; selected analysis
+    # proxy duration must match exactly the clip window and no full source.
+    from directorx.indexing import HashingEmbeddingProvider
+    from directorx.indexing.grouping import VisualSceneGrouper
+    from directorx.indexing.indexer import HybridVideoIndexer
+
+    source = tmp_path / "movie.mp4"
+    _make_video(source, duration=8)
+
+    class WindowDetector:
+        def __init__(self):
+            self.calls = 0
+
+        async def detect(self, path, duration):
+            self.calls += 1
+            assert path.name == "analysis.mp4" and duration == 3.0
+            return [
+                Shot(id="s1", source_range=TimeRange(start_s=0, end_s=1.5)),
+                Shot(id="s2", source_range=TimeRange(start_s=1.5, end_s=duration)),
+            ]
+
+    detector, transcriber = WindowDetector(), FixedTranscriber()
+    keyframes, captioner, tagger = FakeKeyframes(), FixedCaptioner(), FixedTagger()
+    embeddings = HashingEmbeddingProvider(dimension=128)
+    indexer = HybridVideoIndexer(
+        cache_dir=tmp_path / "index-cache",
+        shot_detector=detector,
+        scene_grouper=VisualSceneGrouper(
+            FixedVisualEmbedder(), similarity_threshold=0.9, max_scene_duration_s=4
+        ),
+        transcriber=transcriber,
+        keyframe_extractor=keyframes,
+        captioner=captioner,
+        tagger=tagger,
+        embedding_provider=embeddings,
+    )
+    index = asyncio.run(
+        indexer.build(
+            source, window={"start_s": 2.5, "end_s": 5.5, "path": str(source)}
+        )
+    )
+    first_counts = (
+        detector.calls,
+        transcriber.calls,
+        keyframes.calls,
+        captioner.calls,
+        tagger.calls,
+    )
+    assert all(
+        scene.source_range.start_s >= 2.5 and scene.source_range.end_s <= 5.5
+        for scene in index.scenes
+    )
+    assert index.duration_s == 3.0 and index.source_ranges == [
+        {"path": str(source), "start_s": 2.5, "end_s": 5.5}
+    ]
+    assert index.video_path == source.resolve()
+    assert index.scenes[0].shots[0].keyframes[0].path.is_file()
+    assert index.scenes[0].shots[0].keyframes[0].timestamp_s >= 2.5
+    assert all(
+        line.start_s >= 2.5 and line.end_s <= 5.5
+        for scene in index.scenes
+        for line in scene.dialogue
+    )
+    # Both indexing stages get only the proxy. The public returned index retains
+    # the original source path and original timing for renderer/grounding.
+    assert index.scenes and all(scene.dense_caption for scene in index.scenes)
+    assert 2.5 <= index.scenes[0].shots[0].keyframes[0].timestamp_s <= 5.5
+    cached = asyncio.run(
+        indexer.build(
+            source, window={"start_s": 2.5, "end_s": 5.5, "path": str(source)}
+        )
+    )
+    assert cached.video_path == source.resolve() and len(cached.scenes) == len(
+        index.scenes
+    )
+    assert all(value == 1 for value in first_counts)
+
+
+def test_clip_index_refuses_an_invalid_window(tmp_path: Path) -> None:
+    source = tmp_path / "movie.mp4"
+    _make_video(source, duration=5)
+    indexer = HybridVideoIndexer(
+        cache_dir=tmp_path / "index-cache",
+        shot_detector=FixedDetector(),
+        scene_grouper=None,
+        transcriber=FixedTranscriber(),
+        keyframe_extractor=None,
+        captioner=None,
+        tagger=None,
+        embedding_provider=HashingEmbeddingProvider(dimension=8),
+    )
+    with pytest.raises(ValueError, match="nonnegative start before end"):
+        asyncio.run(indexer.build(source, window={"start_s": 3, "end_s": 1}))
+    with pytest.raises(ValueError, match="nonnegative start before end"):
+        asyncio.run(indexer.build(source, window={"start_s": -1, "end_s": 1}))
+    with pytest.raises(ValueError, match="outside the source video"):
+        asyncio.run(indexer.build(source, window={"start_s": 10, "end_s": 12}))

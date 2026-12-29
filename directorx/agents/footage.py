@@ -59,7 +59,33 @@ class FootageAnalystAgent:
         if task.assignee != self.role:
             raise ValueError("Footage Analyst can only execute its own tasks")
         try:
-            index = await self.run(video_path)
+            if task.constraints:
+                windows = [
+                    line
+                    for line in task.constraints
+                    if line.startswith("source-window:")
+                ]
+                if windows:
+                    import json
+
+                    parsed = [
+                        json.loads(line[len("source-window:") :]) for line in windows
+                    ]
+                    index = await self.indexer.build_many(
+                        [Path(item["path"]) for item in parsed],
+                        windows=[
+                            {
+                                "path": item["path"],
+                                "start_s": item["start_s"],
+                                "end_s": item["end_s"],
+                            }
+                            for item in parsed
+                        ],
+                    )
+                else:
+                    index = await self.run(video_path)
+            else:
+                index = await self.run(video_path)
         except Exception as exc:
             result = TaskResult(
                 task_id=task.task_id,

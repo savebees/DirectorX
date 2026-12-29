@@ -868,3 +868,107 @@ def test_corrupt_or_empty_cues_do_not_become_searchable_subtitles(
         "00:01.000 --> 00:02.250\nA tiny cue.\n"
     )
     assert len(vtt) == 1 and vtt[0].start_s == 1.0 and vtt[0].end_s == 2.25
+
+
+def test_source_clips_extract_only_their_range_and_keep_subtitles_searchable(
+    tmp_path: Path,
+) -> None:
+    import shutil
+    import subprocess
+
+    import pytest
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe are required for source clip extraction")
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    path = tmp_path / "source.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10:duration=6",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+    )
+    full = wb.library.add(path)
+    original_bytes = path.read_bytes()
+    srt = tmp_path / "dialogue.srt"
+    srt.write_text(
+        "1\n00:00:01,000 --> 00:00:02,000\nFirst important <i>lesson</i>\n\n"
+        "2\n00:00:04,000 --> 00:00:05,500\nSecond unique phrase\n\n"
+        "3\n00:00:05,800 --> 00:00:06,000\nTail\n",
+        encoding="utf-8",
+    )
+    wb.library.associate_subtitle(full.id, srt)
+    clip = wb.create_clip(
+        full.id, {"start_s": 0.5, "end_s": 2.5, "caption": "The lesson"}
+    )
+    assert clip["id"] != full.id and clip["path"] != path
+    assert (
+        clip["clip"]["source_asset_id"] == full.id
+        and clip["clip"]["start_s"] == 0.5
+        and clip["clip"]["end_s"] == 2.5
+    )
+    assert clip["clip"]["caption"] == "The lesson"
+    assert 1.6 <= clip["duration_s"] <= 2.3
+    assert clip["tags"] and "source-clip" in clip["tags"]
+    assert path.read_bytes() == original_bytes
+    # Full-source library search still finds the original full film, while
+    # the saved short clip contains only a locally timed matching subtitle.
+    assert wb.search("unique phrase")["cue_total"] == 1
+    assert wb.search("unique phrase")["hits"][0]["id"] == full.id
+    found = wb.search("lesson")
+    assert found["cue_total"] == 2
+    clip_hit = next(hit for hit in found["cue_hits"] if hit["asset_id"] == clip["id"])
+    assert clip_hit["start_s"] == 0.5 and clip_hit["end_s"] == 1.5
+    source_hit = next(hit for hit in found["cue_hits"] if hit["asset_id"] == full.id)
+    assert source_hit["start_s"] == 1.0 and source_hit["end_s"] == 2.0
+    assert len(wb.library.subtitle_cues(clip["id"])) == 1
+    assert wb.search("The lesson")["hits"][0]["id"] == clip["id"]
+    same = wb.create_clip(
+        full.id, {"start_s": 0.5, "end_s": 2.5, "caption": "Renamed range"}
+    )
+    assert same["id"] == clip["id"] and same["clip"]["caption"] == "Renamed range"
+    with pytest.raises(ValueError, match="End is beyond"):
+        wb.create_clip(full.id, {"start_s": 5.5, "end_s": 30})
+    with pytest.raises(ValueError, match="later than start"):
+        wb.create_clip(full.id, {"start_s": 3, "end_s": 3})
+    with pytest.raises(ValueError, match="max 300"):
+        wb.create_clip(full.id, {"start_s": 0, "end_s": 301})
+    # Source clip appears in a project bin and can be used without whole-film inputs.
+    project = wb.create_project("Clip only", "Use the selected phrase", 10)
+    wb.assign_assets(project["id"], [clip["id"]])
+    record = wb.project(project["id"])
+    assert record["assets"][0]["clip"]["start_s"] == 0.5
+    assert record["assets"][0]["path"] == clip["path"]
+
+
+def test_project_plan_passes_only_clip_sources_and_records_time_windows(
+    tmp_path: Path,
+) -> None:
+    from directorx.workbench import MediaWorkbench
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    video = _make_asset(wb, "source")
+    wb.library._write_asset(video)
+    project = wb.create_project("Range test", "Use exact source ranges", 10)
+    wb.assign_assets(project["id"], [video.id])
+    config = tmp_path / "config.toml"
+    config.write_text("not an actual config", encoding="utf-8")
+    plan = wb.tasks.build_plan(project["id"], config_path=config)
+    assert plan["video_source_windows"] == []
+    assert plan["argv"].count("--video") == 1
+    # A project-bin range view records exact source windows, independent of the
+    # run's allowed-source scope; a whole source without a view needs no window.
+    videos = wb.tasks._validated_project(project["id"])[1]
+    videos[0]["clip"] = {"source_asset_id": video.id, "start_s": 3.0, "end_s": 8.0}
+    assert wb.tasks._pending_ranges(videos) == [
+        {"path": str(video.path), "start_s": 3.0, "end_s": 8.0}
+    ]

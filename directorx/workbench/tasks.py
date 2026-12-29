@@ -158,6 +158,24 @@ class ProjectTasks:
                 problems.append(f"Source video is missing: {asset['title']}.")
         return project, videos, problems
 
+    def _pending_ranges(self, videos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Pass range windows for original-library clip views, not already-cut files."""
+        result = []
+        for video in videos:
+            clip = video.get("clip")
+            if not clip:
+                continue
+            if self.library.root / "clips" in Path(video["path"]).resolve().parents:
+                continue
+            result.append(
+                {
+                    "path": video["path"],
+                    "start_s": float(clip["start_s"]),
+                    "end_s": float(clip["end_s"]),
+                }
+            )
+        return result
+
     def _plan_paths(self, project_id: str) -> Path:
         return self.root / "plans"
 
@@ -201,6 +219,16 @@ class ProjectTasks:
             command.extend(["--video", video["path"]])
         for video in videos:
             command.extend(["--allowed-source", video["path"]])
+        # A source-clip asset is already an explicit cut of its source. The
+        # video itself is pinned and passed as the run input; no need to re-cut.
+        windows = self._pending_ranges(videos)
+        for window in windows:
+            command.extend(
+                [
+                    "--clip-range",
+                    f"@{window['path']}:{window['start_s']}:{window['end_s']}",
+                ]
+            )
         plan = {
             "id": plan_id,
             "project_id": project_id,
@@ -209,6 +237,7 @@ class ProjectTasks:
             "target_duration_s": project["target_duration_s"],
             "source_ids": source_ids,
             "source_paths": [v["path"] for v in videos],
+            "video_source_windows": windows,
             "excluded_assets": [
                 {"id": a["id"], "title": a["title"], "kind": a["kind"]}
                 for a in project["assets"]

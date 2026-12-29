@@ -226,6 +226,9 @@ class GroundingAgent:
         story_summary: StorySummary,
         work_dir: Path,
     ) -> GroundedClip:
+        # All candidate ranges were intersected with the project's source
+        # windows in _load_artifacts. Search padding is clamped to the matching
+        # scene (which is already clipped); no frame or model sees overhang.
         candidates = await self.retriever.search(
             shot,
             index,
@@ -362,12 +365,24 @@ class GroundingAgent:
             clips = await GroundingBatchProcessor(
                 self, max_parallel=self.max_parallel
             ).run(shots, index, story_summary, staging_dir)
-            starts = [clip.source_range.start_s for clip in clips]
-            if starts != sorted(starts):
-                raise ValueError(
-                    "Grounded clips violate approved source chronology: "
-                    + " -> ".join(f"{start:.3f}s" for start in starts)
+            # Sources keep local time coordinates. Sequence must be chronological
+            # when adjacent clips share a source; switching between selected
+            # source clips or non-monotonic original windows is allowed.
+            last_by_source: dict[Path, float] = {}
+            for clip in clips:
+                source_key = (
+                    (clip.source_video or index.video_path).expanduser().resolve()
                 )
+                start = clip.source_range.start_s
+                previous = last_by_source.get(source_key)
+                if previous is not None and start < previous:
+                    raise ValueError(
+                        "Grounded clips violate approved source chronology: "
+                        + " -> ".join(
+                            f"{value:.3f}s" for value in last_by_source.values()
+                        )
+                    )
+                last_by_source[source_key] = start
             manifest = GroundingManifest(
                 source_video=index.video_path,
                 clips=clips,
@@ -503,6 +518,107 @@ class GroundingAgent:
             )
             if not index.scenes:
                 raise ValueError("Source policy excluded every indexed scene")
+            # Enforce requested clip windows on both scene candidates and the
+            # final frame-range checks; source coordinates remain absolute.
+            windows = policy_payload.get("allowed_source_ranges") or []
+            by_path: dict[Path, list[TimeRange]] = {}
+            for item in windows:
+                bounds = TimeRange(
+                    start_s=float(item["start_s"]), end_s=float(item["end_s"])
+                )
+                if bounds.end_s <= bounds.start_s or bounds.start_s < 0:
+                    raise ValueError("Source range policy has invalid bounds")
+                by_path.setdefault(
+                    Path(str(item["path"])).expanduser().resolve(), []
+                ).append(bounds)
+            if by_path:
+                clipped_scenes = []
+                for scene in index.scenes:
+                    source = (
+                        (scene.source_video or index.video_path).expanduser().resolve()
+                    )
+                    for bounds in by_path.get(source, []):
+                        lo, hi = (
+                            max(bounds.start_s, scene.source_range.start_s),
+                            min(bounds.end_s, scene.source_range.end_s),
+                        )
+                        if hi > lo:
+                            clipped_scenes.append(
+                                scene.model_copy(
+                                    update={
+                                        "source_range": TimeRange(start_s=lo, end_s=hi)
+                                    },
+                                    deep=True,
+                                )
+                            )
+                            break
+                if not clipped_scenes:
+                    raise ValueError("Source range policy excluded every indexed scene")
+                index = index.model_copy(update={"scenes": clipped_scenes})
+                # Validate the full story hierarchy first, then retain only
+                # sequences/scenes intersecting this project's visible footage.
+                full_index = VideoIndex.model_validate_json(
+                    index_path.read_text(encoding="utf-8")
+                )
+                checked = validate_story_summary(
+                    full_index,
+                    StorySummary.model_validate_json(
+                        summary_path.read_text(encoding="utf-8")
+                    ),
+                )
+                visible = {scene.id for scene in index.scenes}
+                sequences = [
+                    sequence.model_copy(
+                        update={
+                            "scene_ids": [
+                                scene_id
+                                for scene_id in sequence.scene_ids
+                                if scene_id in visible
+                            ]
+                        }
+                    )
+                    for sequence in checked.sequences
+                    if visible.intersection(sequence.scene_ids)
+                ]
+                sequence_ids = {sequence.id for sequence in sequences}
+                acts = [
+                    act.model_copy(
+                        update={
+                            "sequence_ids": [
+                                value
+                                for value in act.sequence_ids
+                                if value in sequence_ids
+                            ]
+                        }
+                    )
+                    for act in checked.acts
+                    if sequence_ids.intersection(act.sequence_ids)
+                ]
+                trimmed = checked.model_copy(
+                    update={"sequences": sequences, "acts": acts}
+                )
+                board = Storyboard.model_validate_json(
+                    storyboard_path.read_text(encoding="utf-8")
+                )
+                beats = []
+                for beat in board.beats:
+                    evidence = [
+                        value for value in beat.evidence_scene_ids if value in visible
+                    ]
+                    if not evidence:
+                        continue
+                    beats.append(
+                        beat.model_copy(update={"evidence_scene_ids": evidence})
+                    )
+                board = board.model_copy(update={"beats": beats})
+                narration = (
+                    NarrationManifest.model_validate_json(
+                        narration_refs[0].path.read_text(encoding="utf-8")
+                    )
+                    if narration_refs
+                    else None
+                )
+                return index, trimmed, board, narration
         index.search_db_path = search_path
         summary = StorySummary.model_validate_json(
             summary_path.read_text(encoding="utf-8")

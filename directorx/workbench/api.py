@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from directorx.media import MediaAsset, MediaImportError, MediaLibrary
 from directorx.media.catalog_search import query_terms, search_catalog, search_cues
 from directorx.workbench.archive import export_archive, plan_restore, restore_archive
+from directorx.workbench.clips import ClipService
 from directorx.workbench.tasks import ProjectTasks
 
 
@@ -71,6 +72,7 @@ class MediaWorkbench:
         self._tag_cache: dict[str, int] | None = None
         self.state_directory = self.library.root / ".directorx" / "workbench"
         self.state_directory.mkdir(parents=True, exist_ok=True)
+        self.clips = ClipService(self)
         self.tasks = ProjectTasks(self)
         self.state.initialized.set()
         if background:
@@ -312,8 +314,25 @@ class MediaWorkbench:
         detail["scenes"] = scenes[:12]
         if rich:
             detail["media_available"] = asset.path.is_file()
+        clip = self.clips.clip_info(asset.id)
+        if clip:
+            detail["clip"] = {
+                "source_asset_id": clip["source_asset_id"],
+                "source_fingerprint": clip["source_fingerprint"],
+                "start_s": clip["start_s"],
+                "end_s": clip["end_s"],
+                "caption": clip["caption"],
+            }
         result.update(detail)
         return result
+
+    def create_clip(self, source_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.clips.create(
+            source_id,
+            start_s=payload.get("start_s", 0),
+            end_s=payload.get("end_s", 0),
+            caption=str(payload.get("caption") or ""),
+        )
 
     def patch_asset(self, asset_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         asset = self.library.get(asset_id)
@@ -588,7 +607,19 @@ class MediaWorkbench:
                 assets.append(self.library.get(asset_id))
             except KeyError:
                 continue
-        return self._project_record(row, assets)
+        record = self._project_record(row, assets)
+        clips = self.clips.annotations(assets)
+        for item in record["assets"]:
+            clip = clips.get(item["id"])
+            if clip:
+                item["clip"] = {
+                    "source_asset_id": clip["source_asset_id"],
+                    "source_fingerprint": clip["source_fingerprint"],
+                    "start_s": clip["start_s"],
+                    "end_s": clip["end_s"],
+                    "caption": clip["caption"],
+                }
+        return record
 
     def projects_list(self) -> list[dict[str, Any]]:
         with self.library._ai_db() as db:
@@ -900,6 +931,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return
             if len(parts) == 4 and parts[3] == "detail" and method == "GET":
                 self._json(wb.asset_detail(asset_id, rich=True))
+                return
+            if len(parts) == 4 and parts[3] == "clips" and method == "POST":
+                self._json(wb.create_clip(asset_id, self._body()), 201)
                 return
             if len(parts) == 4 and parts[3] == "thumbnail" and method == "GET":
                 self._serve_thumbnail(asset_id)

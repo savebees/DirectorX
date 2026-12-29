@@ -4,10 +4,12 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from directorx.core.models import (
     DialogueLine,
@@ -86,6 +88,7 @@ def merge_video_indexes(indexes: Sequence[VideoIndex]) -> VideoIndex:
         duration_s=sum(index.duration_s for index in indexes),
         scenes=scenes,
         index_version=indexes[0].index_version,
+        source_ranges=[item for index in indexes for item in index.source_ranges],
     )
 
 
@@ -119,10 +122,22 @@ class HybridVideoIndexer:
             raise ValueError("batch_size must be positive")
         self.batch_size = batch_size
 
-    async def build(self, video_path: Path) -> VideoIndex:
+    async def build(
+        self, video_path: Path, *, window: dict | None = None
+    ) -> VideoIndex:
         source = video_path.resolve()
         if not source.is_file():
             raise FileNotFoundError(source)
+        if window is not None:
+            # Range-aware index uses a project-specific index directory instead
+            # of the full movie cache, and retains original source coordinates.
+            start_s, end_s = float(window["start_s"]), float(window["end_s"])
+            if start_s < 0 or end_s <= start_s:
+                raise ValueError("Clip window must have a nonnegative start before end")
+            cache = self.cache
+            return await self._build_window(
+                source, start_s, end_s, cache, str(window.get("fingerprint", ""))
+            )
         decision = await asyncio.to_thread(self.cache.resolve, source)
         if (
             decision.cached_index is not None
@@ -198,18 +213,243 @@ class HybridVideoIndexer:
         await asyncio.to_thread(self.cache.commit, source, index)
         return index
 
-    async def build_many(self, video_paths: Sequence[Path]) -> VideoIndex:
-        """Index several sources into one scene set holding each source's path."""
+    async def _build_window(
+        self,
+        source: Path,
+        start_s: float,
+        end_s: float,
+        cache: VideoIndexCache,
+        fingerprint: str,
+    ) -> VideoIndex:
+        identity = json.dumps(
+            [str(source), fingerprint, start_s, end_s, self.INDEX_VERSION]
+        ).encode()
+        work = cache.root / "clip-indexes" / hashlib.sha256(identity).hexdigest()[:32]
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True, exist_ok=True)
+        index_path, search_path = work / "index.json", work / "search.sqlite3"
+        if index_path.is_file() and search_path.is_file():
+            cached = VideoIndex.model_validate_json(
+                index_path.read_text(encoding="utf-8")
+            )
+            wanted_fp = fingerprint
+            if not wanted_fp:
+                from directorx.indexing.cache import (
+                    source_fingerprint as fingerprint_file,
+                )
 
+                wanted_fp = fingerprint_file(source)
+            if (
+                cached.index_version == self.INDEX_VERSION
+                and cached.scenes
+                and cached.source_fingerprint == (wanted_fp or None)
+                and bool(cached.source_ranges)
+                and cached.source_ranges[0]["path"] == str(source)
+                and cached.source_ranges[0]["start_s"] == start_s
+                and min(end_s, cached.source_ranges[0]["end_s"] + cached.duration_s)
+                <= cached.source_ranges[0]["end_s"]
+            ):
+                cached.search_db_path = search_path
+                # Cache identity includes original source time window, not just
+                # a repeated filename whose first and last scene happen inside.
+                return cached.model_copy(
+                    update={
+                        "source_ranges": [
+                            {"path": str(source), "start_s": start_s, "end_s": end_s}
+                        ]
+                    }
+                )
+        total = await asyncio.to_thread(_probe_duration, source)
+        end_s = min(end_s, total)
+        if end_s <= start_s:
+            raise ValueError("Clip window is outside the source video")
+        # Derive a clip-only analysis proxy so ASR, shot boundaries and visual
+        # models cannot inspect outside the selected range. Original media and
+        # original source timestamps remain authoritative for rendering/UI.
+        analysis = work / "analysis.mp4"
+        proxy = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-ss",
+                f"{start_s:.3f}",
+                "-i",
+                str(source),
+                "-t",
+                f"{end_s - start_s:.3f}",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "24",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                str(analysis),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+        if proxy.returncode or not analysis.is_file() or analysis.stat().st_size == 0:
+            raise ValueError("Could not create a bounded clip analysis proxy")
+        detected, dialogue = await asyncio.gather(
+            self.shot_detector.detect(analysis, end_s - start_s),
+            self.transcriber.transcribe(analysis),
+        )
+        # Detector/ASR coordinates are proxy-local. Convert them once to the
+        # original timeline; retain their original source paths for rendering.
+        shift = start_s
+        clipped = []
+        for shot in detected:
+            lo, hi = shot.source_range.start_s + shift, shot.source_range.end_s + shift
+            lo, hi = max(start_s, lo), min(end_s, hi)
+            if hi - lo <= 1e-3:
+                continue
+            cloned = shot.model_copy(
+                update={
+                    "source_range": TimeRange(start_s=lo, end_s=hi),
+                    "keyframes": [
+                        k.model_copy(update={"timestamp_s": k.timestamp_s + shift})
+                        for k in shot.keyframes
+                    ],
+                },
+                deep=True,
+            )
+            clipped.append(cloned)
+        dialogue = [
+            line.model_copy(
+                update={"start_s": line.start_s + shift, "end_s": line.end_s + shift},
+                deep=True,
+            )
+            for line in dialogue
+        ]
+        cursor = start_s
+        continuous: list[TimeRange] = []
+        for shot in sorted(clipped, key=lambda item: item.source_range.start_s):
+            lo = max(start_s, shot.source_range.start_s)
+            if cursor > start_s and lo - cursor > 1e-3:
+                continuous.append(TimeRange(start_s=cursor, end_s=lo))
+            hi = min(end_s, max(lo, shot.source_range.end_s))
+            if hi - lo > 1e-3:
+                continuous.append(TimeRange(start_s=lo, end_s=hi))
+            cursor = max(cursor, hi)
+        if cursor < end_s - 1e-3:
+            continuous.append(TimeRange(start_s=cursor, end_s=end_s))
+        if not continuous:
+            continuous = [TimeRange(start_s=start_s, end_s=end_s)]
+        shots: list[Shot] = []
+        for number, value in enumerate(continuous, start=1):
+            item = Shot(id=f"shot-{number:04d}", source_range=value)
+            item.dialogue = [
+                line.model_copy(
+                    update={
+                        "start_s": max(value.start_s, line.start_s),
+                        "end_s": min(value.end_s, line.end_s),
+                    }
+                )
+                for line in self._dialogue_for_range(dialogue, value)
+            ]
+            shots.append(item)
+        frames = await self.keyframe_extractor.extract(
+            analysis, shots, work / "keyframes"
+        )
+
+        def original_frame(frame):
+            return frame.model_copy(update={"timestamp_s": frame.timestamp_s + shift})
+
+        frames = {
+            key: [original_frame(frame) for frame in values]
+            for key, values in frames.items()
+        }
+        for shot in shots:
+            shot.keyframes = frames.get(shot.id, [])
+        scenes = await self.scene_grouper.group(shots)
+        for scene in scenes:
+            scene.transcript = " ".join(line.text for line in scene.dialogue)
+            scene.keyframes = [k for shot in scene.shots for k in shot.keyframes]
+        captions = await self._caption_with_checkpoint(
+            scenes, work / "dense-captions-v1.json"
+        )
+        tags_by_id = await self._tag_with_checkpoint(
+            scenes, work / f"scene-tags-v{self.INDEX_VERSION}.json"
+        )
+        for scene in scenes:
+            scene.dense_caption = captions[scene.id]
+            tags = tags_by_id[scene.id]
+            scene.caption, scene.short_summary, scene.tags = (
+                tags.caption,
+                tags.short_summary,
+                tags.tags,
+            )
+            scene.characters, scene.actions, scene.location, scene.objects = (
+                tags.characters,
+                tags.actions,
+                tags.location,
+                tags.objects,
+            )
+        docs = [scene_document(scene) for scene in scenes]
+        vectors = await self.embedding_provider.embed(docs)
+        index = VideoIndex(
+            video_path=source,
+            source_ranges=[{"path": str(source), "start_s": start_s, "end_s": end_s}],
+            duration_s=end_s - start_s,
+            scenes=scenes,
+            index_version=self.INDEX_VERSION,
+            search_db_path=search_path,
+            source_fingerprint=fingerprint or None,
+        )
+        await asyncio.to_thread(
+            SceneSearchStore(search_path, self.embedding_provider).build, index, vectors
+        )
+        index_path.write_text(index.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        return index
+
+    async def build_many(
+        self,
+        video_paths: Sequence[Path],
+        *,
+        windows: Sequence[dict[str, Any]] | None = None,
+    ) -> VideoIndex:
+        """Index sources (or exact clip ranges) into one scene set."""
         paths = list(video_paths)
         if not paths:
             raise ValueError("At least one source video is required")
-        if len(paths) == 1:
+        windows = list(windows or [])
+        if windows:
+            if len(windows) != len(paths):
+                raise ValueError("Each source must have exactly one clip window")
+            indexes = [
+                await self.build(path, window=window if window.get("path") else None)
+                for path, window in zip(paths, windows, strict=True)
+            ]
+        elif len(paths) == 1:
             return await self.build(paths[0])
-        indexes = [await self.build(path) for path in paths]
+        else:
+            indexes = [await self.build(path) for path in paths]
         identity = json.dumps(
             [
-                [str(index.video_path.resolve()), index.source_fingerprint]
+                [
+                    str(index.video_path.resolve()),
+                    index.source_fingerprint,
+                    str(index.duration_s),
+                    *(
+                        str([s.id, s.source_range.start_s, s.source_range.end_s])
+                        for s in index.scenes
+                    ),
+                ]
                 for index in indexes
             ],
             ensure_ascii=False,

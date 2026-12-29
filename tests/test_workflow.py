@@ -633,3 +633,168 @@ def test_resume_preserves_pinned_sources_and_rejects_changed_policy(
                 allowed_source_videos=[source, alternate, outsider],
             )
         )
+
+
+def test_clip_ranges_are_recorded_and_restored_on_resume(tmp_path: Path) -> None:
+    video = tmp_path / "full.mp4"
+    video.write_bytes(b"full movie")
+    ranges = [{"path": str(video), "start_s": 4.0, "end_s": 8.0}]
+    director = FakeDirector(tmp_path / "coordination", blocked_stage="grounding")
+    workflow = DirectorWorkflow(
+        director,
+        artifacts_dir=tmp_path / "artifacts",
+        checkpoint_path=tmp_path / "checkpoint.sqlite3",
+    )
+    state = asyncio.run(
+        workflow.run(
+            project_id="ranged",
+            video_path=[video],
+            brief="Only selected window",
+            allowed_source_videos=[video],
+            allowed_source_ranges=ranges,
+        )
+    )
+    assert state["statuses"]["grounding"] == "blocked"
+    assert state["allowed_source_ranges"] == ranges
+    policy = json.loads((tmp_path / "artifacts" / "source-policy.json").read_text())
+    assert policy["allowed_source_ranges"] == ranges
+    director.blocked_stage = None
+    resumed = asyncio.run(workflow.run(project_id="ranged", resume=True))
+    assert resumed["review_passed"] and resumed["allowed_source_ranges"] == ranges
+    # Once the project has completed, re-running it is refused rather than
+    # silently overwriting the original plan, including with new clip ranges.
+    with pytest.raises(ValueError, match="already completed"):
+        asyncio.run(
+            workflow.run(
+                project_id="ranged",
+                resume=True,
+                allowed_source_videos=[video],
+                allowed_source_ranges=[
+                    {"path": str(video), "start_s": 5.0, "end_s": 8.0}
+                ],
+            )
+        )
+    with pytest.raises(ValueError, match="allowed source video"):
+        asyncio.run(
+            workflow.run(
+                project_id="unpinned",
+                video_path=video,
+                brief="Bad",
+                allowed_source_ranges=ranges,
+            )
+        )
+
+
+def test_policy_scopes_grounding_scenes_to_clip_window() -> None:
+    import tempfile
+
+    from directorx.agents.grounding import GroundingAgent
+    from directorx.coordination import AgentRole, ArtifactRef, TaskContext
+    from directorx.core.models import (
+        Scene,
+        StoryAct,
+        StoryBeat,
+        Storyboard,
+        StorySequence,
+        StorySummary,
+        TimeRange,
+        VideoIndex,
+    )
+
+    index = VideoIndex(
+        video_path=Path("/movie.mp4"),
+        duration_s=20,
+        scenes=[
+            Scene(
+                id="a",
+                source_range=TimeRange(start_s=0, end_s=10),
+                caption="a",
+                short_summary="a",
+            ),
+            Scene(
+                id="b",
+                source_range=TimeRange(start_s=10, end_s=20),
+                caption="b",
+                short_summary="b",
+            ),
+        ],
+    )
+    summary = StorySummary(
+        title="Film",
+        short_summary="Two parts",
+        sequences=[
+            StorySequence(
+                id="one", title="All", short_summary="all", scene_ids=["a", "b"]
+            )
+        ],
+        acts=[
+            StoryAct(id="act", title="Act", short_summary="act", sequence_ids=["one"])
+        ],
+    )
+    storyboard = Storyboard(
+        title="Cut",
+        logline="A short shot",
+        narrative_angle="Observe",
+        target_duration_s=2,
+        beats=[
+            StoryBeat(
+                id="beat",
+                purpose="Show the watch",
+                story_content="A watch on the table",
+                target_duration_s=2,
+                narration="One",
+                visual_intent="A watch",
+                mood="quiet",
+                source_sequence_ids=["one"],
+                evidence_scene_ids=["a"],
+            )
+        ],
+    )
+    paths = {}
+    for key, name, content in [
+        ("index", "index.json", index.model_dump_json()),
+        ("search", "search.sqlite3", "x"),
+        ("summary", "story-summary.json", summary.model_dump_json()),
+        ("storyboard", "storyboard.json", storyboard.model_dump_json()),
+        (
+            "policy",
+            "policy.json",
+            json.dumps(
+                {
+                    "allowed_source_videos": ["/movie.mp4"],
+                    "allowed_source_ranges": [
+                        {"path": "/movie.mp4", "start_s": 4, "end_s": 7}
+                    ],
+                }
+            ),
+        ),
+    ]:
+        path = Path(tempfile.mkdtemp()) / name
+        path.write_text(content)
+        paths[key] = path
+    try:
+        task = TaskContext(
+            task_id="ground",
+            assignee=AgentRole.GROUNDING,
+            objective="Ground",
+            input_artifacts=[
+                ArtifactRef(name="video-index", path=paths["index"]),
+                ArtifactRef(name="scene-search-database", path=paths["search"]),
+                ArtifactRef(name="story-summary", path=paths["summary"]),
+                ArtifactRef(name="storyboard", path=paths["storyboard"]),
+                ArtifactRef(name="source-policy", path=paths["policy"]),
+            ],
+            expected_output="clips",
+            acceptance_criteria=["scope"],
+        )
+        loaded, checked, _, _ = GroundingAgent._load_artifacts(task)
+        assert [
+            (s.id, s.source_range.start_s, s.source_range.end_s) for s in loaded.scenes
+        ] == [("a", 4, 7)]
+        assert checked.sequences[0].scene_ids == ["a"]
+        assert (
+            GroundingAgent(model=None, retriever=None, frame_extractor=None) is not None
+        )
+    finally:
+        for path in paths.values():
+            path.unlink()

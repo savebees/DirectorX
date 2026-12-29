@@ -351,7 +351,12 @@ class MediaDirectoryOperations:
             ):
                 continue
             source = str(payload.get("source", ""))
-            if not source.lower().endswith((".srt", ".vtt")):
+            raw = payload.get("cues")
+            # Clips carry already-parsed subtitle spans from their source. A
+            # provenance label such as clip:<asset>:<start> is not a filename.
+            if not source.lower().endswith((".srt", ".vtt")) and not isinstance(
+                raw, list
+            ):
                 continue
             raw = payload.get("cues")
             if isinstance(raw, list):

@@ -81,6 +81,7 @@ class Scene(BaseModel):
 
 class VideoIndex(BaseModel):
     video_path: Path
+    source_ranges: list[dict[str, object]] = Field(default_factory=list)
     duration_s: Seconds
     scenes: list[Scene]
     index_version: int = 1
