@@ -9,6 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Literal
 
+from .cues import SubtitleCue, cue_text, parse_subtitle_cues
 from .metadata import (
     _CSV_FIELDS,
     _dedupe,
@@ -106,19 +107,25 @@ class MediaAnnotationOperations:
                 self.associate_subtitle(asset.id, candidate)
 
     def _append_transcript(
-        self, asset_id: str, source: str, text: str, terms: list[str] | None = None
+        self,
+        asset_id: str,
+        source: str,
+        text: str,
+        terms: list[str] | None = None,
+        *,
+        cues: list[SubtitleCue] | None = None,
     ) -> None:
         directory = self._collection_dir(asset_id)
         directory.mkdir(parents=True, exist_ok=True)
         line_path = directory / "transcripts.jsonl"
-        line = json.dumps(
-            {
-                "source": source,
-                "text": text,
-                "terms": (_split_terms(text) if terms is None else list(terms)),
-            },
-            ensure_ascii=False,
-        )
+        payload = {
+            "source": source,
+            "text": text,
+            "terms": (_split_terms(text) if terms is None else list(terms)),
+        }
+        if cues is not None:
+            payload["cues"] = [[cue.start_s, cue.end_s, cue.text] for cue in cues]
+        line = json.dumps(payload, ensure_ascii=False)
         lines = (
             line_path.read_text(encoding="utf-8").splitlines()
             if line_path.is_file()
@@ -135,6 +142,8 @@ class MediaAnnotationOperations:
                 if existing and not existing.endswith("\n"):
                     stream.write("\n")
                 stream.write(text.strip() + "\n")
+        if source.lower().endswith((".srt", ".vtt")):
+            self._recache_subtitle_cues(asset_id)
         self._reindex_fts(asset_id)
 
     def associate_subtitle(
@@ -155,9 +164,13 @@ class MediaAnnotationOperations:
         if not subtitle_path.is_file():
             raise MediaImportError(f"Subtitle file does not exist: {subtitle_path}")
         raw = subtitle_path.read_text(encoding="utf-8-sig", errors="replace")
-        text = _srt_text(html.unescape(raw))
+        cues = parse_subtitle_cues(raw, vtt=subtitle_path.suffix.lower() == ".vtt")
+        # Plain dialogue files attached under an SRT/VTT name remain text-only.
+        text = cue_text(cues) if cues else _srt_text(html.unescape(raw))
         terms = _split_terms(text)
-        self._append_transcript(asset.id, str(subtitle_path), text, terms)
+        self._append_transcript(
+            asset.id, str(subtitle_path), text, terms, cues=cues or None
+        )
         return terms
 
     def add_scene_metadata(

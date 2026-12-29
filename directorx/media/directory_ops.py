@@ -79,6 +79,17 @@ class MediaDirectoryOperations:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS subtitle_cues (
+                    asset_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    start_s REAL NOT NULL,
+                    end_s REAL NOT NULL,
+                    text TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    PRIMARY KEY(asset_id, source, ordinal)
+                );
+                CREATE INDEX IF NOT EXISTS idx_subtitle_cues_time
+                    ON subtitle_cues(asset_id, start_s, end_s);
                 CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
                     id UNINDEXED,
                     title,
@@ -321,6 +332,91 @@ class MediaDirectoryOperations:
 
     def _collection_path(self, asset_id: str, filename: str) -> Path:
         return self._collection_dir(asset_id) / filename
+
+    def _recache_subtitle_cues(self, asset_id: str) -> None:
+        """Rebuild cue rows from subtitle transcript entries for this asset."""
+        from .cues import cue_text, parse_subtitle_cues
+
+        transcript_path = self._collection_path(asset_id, "transcripts.jsonl")
+        if not transcript_path.is_file():
+            return
+        rows: list[tuple[object, ...]] = []
+        for line in transcript_path.read_text(encoding="utf-8").splitlines():
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict) or not isinstance(
+                payload.get("text"), str
+            ):
+                continue
+            source = str(payload.get("source", ""))
+            if not source.lower().endswith((".srt", ".vtt")):
+                continue
+            raw = payload.get("cues")
+            if isinstance(raw, list):
+                cues = []
+                from .cues import SubtitleCue
+
+                try:
+                    cues = [
+                        SubtitleCue(float(item[0]), float(item[1]), str(item[2]))
+                        for item in raw
+                    ]
+                    cues = [
+                        cue
+                        for cue in cues
+                        if cue.start_s >= 0 and cue.end_s > cue.start_s
+                    ]
+                except (TypeError, ValueError, IndexError):
+                    cues = []
+            else:
+                cues = parse_subtitle_cues(
+                    payload["text"], vtt=source.lower().endswith(".vtt")
+                )
+            if not cues:
+                # Older records contain flattened text only. A source sidecar can
+                # still be recovered when present; never fabricate timestamps.
+                candidate = Path(source)
+                if candidate.is_file():
+                    cues = parse_subtitle_cues(
+                        candidate.read_text(encoding="utf-8-sig", errors="replace"),
+                        vtt=candidate.suffix.lower() == ".vtt",
+                    )
+            rows.extend(
+                (asset_id, source, cue.start_s, cue.end_s, cue.text, ordinal)
+                for ordinal, cue in enumerate(cues)
+                if cue_text([cue])
+            )
+        with self._connect() as db:
+            db.execute("DELETE FROM subtitle_cues WHERE asset_id=?", (asset_id,))
+            db.executemany("INSERT INTO subtitle_cues VALUES (?,?,?,?,?,?)", rows)
+
+    def subtitle_cues(self, asset_id: str) -> list[dict[str, object]]:
+        """Timed cues for this media; legacy text-only imports have none."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT source,start_s,end_s,text,ordinal FROM subtitle_cues "
+                "WHERE asset_id=? ORDER BY start_s, ordinal, source",
+                (asset_id,),
+            ).fetchall()
+        if not rows:
+            self._recache_subtitle_cues(asset_id)
+            with self._connect() as db:
+                rows = db.execute(
+                    "SELECT source,start_s,end_s,text,ordinal FROM subtitle_cues "
+                    "WHERE asset_id=? ORDER BY start_s, ordinal, source",
+                    (asset_id,),
+                ).fetchall()
+        return [
+            {
+                "start_s": row["start_s"],
+                "end_s": row["end_s"],
+                "text": row["text"],
+                "source": row["source"],
+            }
+            for row in rows
+        ]
 
     def _read_collection(self, asset_id: str) -> MediaCollection:
         directory = self._collection_dir(asset_id)

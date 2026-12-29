@@ -1745,6 +1745,17 @@ option {
 .search-field-label select { padding:4px 23px 4px 8px; font-size:11px; }
 .add-archive-note { margin:7px 0 0; font-size:11px; color:var(--muted); line-height:1.7; }
 
+.cue-hits { display:flex; flex-direction:column; gap:4px; margin-top:8px; max-width:100%; }
+.cue-hit { display:flex; align-items:flex-start; gap:8px; background:transparent; border:1px solid var(--line-soft); border-radius:4px; padding:4px 6px; text-align:left; color:var(--muted); font-size:10px; line-height:1.55; }
+.cue-hit:hover { border-color:var(--accent); color:var(--ink); background:var(--surface); }
+.cue-hit .cue-time { white-space:nowrap; }
+.cue-time { font-family:var(--mono); color:var(--accent); font-size:10px; }
+.player-hint { margin:-13px 0 17px; }
+.subtitle-cues { max-height:305px; overflow:auto; display:flex; flex-direction:column; gap:3px; padding-right:4px; }
+.subtitle-cue { display:flex; align-items:flex-start; gap:10px; background:transparent; border:0; border-radius:4px; padding:5px 6px; color:var(--muted); text-align:left; font-size:12px; line-height:1.65; }
+.subtitle-cue.cue-clickable:hover,.subtitle-cue.cue-clickable:focus-visible { background:var(--surface); color:var(--ink); }
+.subtitle-cue .cue-time { flex-shrink:0; padding-top:1px; min-width:67px; }
+
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 
 @media(max-width:1000px){.sidebar{width:208px}.topbar{padding:0 21px}.workspace-name,.brand-divider{display:none}main{padding:32px 25px 45px}h1{font-size:34px}.media-grid{grid-template-columns:repeat(auto-fill,minmax(195px,1fr))}.toolbar .library-search{width:230px}}

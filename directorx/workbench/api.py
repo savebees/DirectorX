@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from directorx.media import MediaAsset, MediaImportError, MediaLibrary
-from directorx.media.catalog_search import search_catalog
+from directorx.media.catalog_search import query_terms, search_catalog, search_cues
 from directorx.workbench.archive import export_archive, plan_restore, restore_archive
 from directorx.workbench.tasks import ProjectTasks
 
@@ -282,6 +282,7 @@ class MediaWorkbench:
             "transcript_terms": collection.transcript_terms,
             "note_terms": collection.note_terms,
             "human_observations": self.library._ai_observations(asset.id),
+            "cues": self.library.subtitle_cues(asset.id),
             "collections": [
                 {"id": row["id"], "title": row["title"], "kind": row["kind"]}
                 for row in self.library.list_collections()
@@ -415,6 +416,7 @@ class MediaWorkbench:
         status: str | None = None,
         limit: int = 48,
         page: int = 1,
+        cue_page: int = 1,
     ) -> dict[str, Any]:
         query = query.strip()
         if not query:
@@ -443,9 +445,48 @@ class MediaWorkbench:
                 limit=limit,
                 page=page,
             )
+            # Timed captions are searched independently from broad asset text.
+            # Cue matches always include the original asset in the same result.
+            cue_limit = 25
+            cue_page = max(1, int(cue_page))
+            cue_result = search_cues(
+                self.library,
+                query,
+                asset_ids=[h.asset.id for h in result["hits"]],
+                limit=cue_limit,
+                page=cue_page,
+            )
+            existing_hits = {hit.asset.id: hit for hit in result["hits"]}
+            for cue in cue_result["hits"]:
+                if cue["asset_id"] in existing_hits:
+                    existing_hits[cue["asset_id"]].matched_by.append("transcript")
+                    existing_hits[cue["asset_id"]].matched_by = sorted(
+                        set(existing_hits[cue["asset_id"]].matched_by)
+                    )
             payload = []
             for hit in result["hits"]:
                 item = self._assets_payload([hit.asset])[0]
+                fields = " ".join(
+                    (
+                        hit.asset.title,
+                        *hit.asset.tags,
+                        *hit.asset.notes,
+                        self.library._transcript_text(hit.asset.id),
+                        self.library._extra_text(hit.asset.id),
+                        " ".join(
+                            self.library._read_collection(hit.asset.id).note_terms
+                        ),
+                    )
+                ).casefold()
+                # Check exact words (hyphenated tags count as one normalized
+                # label). Broad FTS candidates must not show unrelated clips.
+                literal = query.casefold()
+                tags = {tag.casefold() for tag in hit.asset.tags}
+                terms = query_terms(query)
+                if literal not in fields and not all(
+                    term.casefold() in " ".join(tags) for term in terms
+                ):
+                    continue
                 evidence = {
                     "title": "File name or title",
                     "tag": "Tag on this media",
@@ -476,6 +517,18 @@ class MediaWorkbench:
             "page_size": limit,
             "pages": result["pages"],
             "has_more": result["has_more"],
+            "cue_hits": [
+                {
+                    **item,
+                    "asset": self._assets_payload([self.library.get(item["asset_id"])])[
+                        0
+                    ],
+                }
+                for item in cue_result["hits"]
+            ],
+            "cue_total": cue_result["total"],
+            "cue_page": cue_page,
+            "cue_pages": cue_result["pages"],
             "lexical": True,
             "notes": []
             if payload
@@ -828,6 +881,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     status=query.get("status"),
                     limit=int(query.get("limit", query.get("page_size", "48"))),
                     page=int(query.get("page", "1")),
+                    cue_page=int(query.get("cue_page", "1")),
                 )
             )
             return

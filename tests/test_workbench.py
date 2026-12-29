@@ -762,3 +762,109 @@ def test_workbench_static_shell_has_session_store_and_named_controls() -> None:
     assert ".archive-panel .file-picker" in (root / "app.css").read_text(
         encoding="utf-8"
     )
+
+
+def test_timed_subtitles_are_searchable_and_have_source_ranges(tmp_path: Path) -> None:
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb, "film")
+    wb.library._write_asset(asset)
+    srt = tmp_path / "dialogue.srt"
+    srt.write_text(
+        "1\n00:00:02,250 --> 00:00:04,500\nA moving <i>lesson</i> begins.\n\n"
+        "2\n00:00:10,000 --> 00:00:12,000\nWe learned how to stay calm.\n\n"
+        "3\n00:00:22,000 --> 00:00:24,000\nCompletely unrelated dialogue.\n",
+        encoding="utf-8",
+    )
+    wb.library.associate_subtitle(asset.id, srt)
+    wb.library.associate_subtitle(asset.id, srt)  # idempotent imports
+    detail = wb.asset_detail(asset.id)
+    assert [(c["start_s"], c["end_s"], c["text"]) for c in detail["cues"]] == [
+        (2.25, 4.5, "A moving lesson begins."),
+        (10.0, 12.0, "We learned how to stay calm."),
+        (22.0, 24.0, "Completely unrelated dialogue."),
+    ]
+    response = wb.search("lesson")
+    assert response["cue_total"] == 1
+    assert (
+        response["cue_hits"][0]["start_s"] == 2.25
+        and response["cue_hits"][0]["end_s"] == 4.5
+    )
+    assert "transcript" in response["hits"][0]["why"] or any(
+        r["label"] == "Subtitle or transcript" for r in response["hits"][0]["why"]
+    )
+    assert wb.search("lesson learned")["cue_total"] == 0
+    assert wb.search("lesson learned")["hits"] == []
+    assert wb.search("lesson")["cue_total"] == 1
+    assert wb.search("learned how")["cue_total"] == 1
+    assert wb.search("lesson neverappeared")["cue_total"] == 0
+    assert wb.search("unrelated dialogue")["cue_hits"][0]["start_s"] == 22.0
+
+
+def test_legacy_flattened_subtitles_recover_cue_timestamps_when_source_is_available(
+    tmp_path: Path,
+) -> None:
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb, "film")
+    wb.library._write_asset(asset)
+    source = asset.path.with_suffix(".vtt")
+    source.write_text(
+        "WEBVTT\n\n00:00.500 --> 00:01.500\nA phrase under test.\n", encoding="utf-8"
+    )
+    wb.library._append_transcript(asset.id, str(source), "A phrase under test.")
+    rows = wb.asset_detail(asset.id)["cues"]
+    assert len(rows) == 1 and rows[0]["start_s"] == 0.5 and rows[0]["end_s"] == 1.5
+    source.unlink()
+    wb.library._read_collection(asset.id)
+    wb.library._recache_subtitle_cues(asset.id)
+    assert wb.asset_detail(asset.id)["cues"] == []
+
+
+def test_timed_subtitle_search_respects_filters_and_actual_cue_terms(
+    tmp_path: Path,
+) -> None:
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    first = _make_asset(wb, "film", asset_id="asset-00001")
+    second = _make_asset(wb, "other", asset_id="asset-00002", fingerprint="b" * 64)
+    wb.library._write_asset(first)
+    wb.library._write_asset(second)
+    first_srt, second_srt = tmp_path / "first.srt", tmp_path / "second.srt"
+    first_srt.write_text(
+        "1\n00:00:10,500 --> 00:00:12,000\nThe ocean is quiet.\n\n"
+        "2\n00:00:30,000 --> 00:00:32,000\nAnother ocean line.\n",
+        encoding="utf-8",
+    )
+    second_srt.write_text(
+        "1\n00:00:01,000 --> 00:00:02,500\nThe ocean is loud.\n", encoding="utf-8"
+    )
+    wb.library.associate_subtitle(first.id, first_srt)
+    wb.library.associate_subtitle(second.id, second_srt)
+    hits = wb.search("ocean")
+    assert hits["cue_total"] == 3
+    assert [hit["start_s"] for hit in hits["cue_hits"]] == [1.0, 10.5, 30.0]
+    # A two-word cue query must be contained in one source span, not pieced
+    # together across separate cues for the same movie.
+    assert wb.search("ocean quiet")["cue_total"] == 1
+    assert wb.search("ocean quiet")["cue_hits"][0]["start_s"] == 10.5
+    assert wb.search("ocean loud")["cue_total"] == 1
+    assert wb.search("ocean absent")["cue_total"] == 0
+    assert wb.search("ocean absent")["total"] == 0
+    assert wb.search("ocean", kind="audio", status="available")["cue_total"] == 0
+
+
+def test_corrupt_or_empty_cues_do_not_become_searchable_subtitles(
+    tmp_path: Path,
+) -> None:
+    from directorx.media.cues import parse_subtitle_cues, render_srt
+
+    cues = parse_subtitle_cues(
+        "99\n00:00:01,000 --> nope\nBroken timing\n\n"
+        "2\n00:00:05,000 --> 00:00:05,000\nZero length\n\n"
+        "3\n00:00:08,000 --> 00:00:09,250\nHello <i>world</i>.\n"
+    )
+    assert [(c.start_s, c.end_s, c.text) for c in cues] == [(8.0, 9.25, "Hello world.")]
+    assert parse_subtitle_cues(render_srt(cues)) == cues
+    vtt = parse_subtitle_cues(
+        "WEBVTT\n\nSTYLE\n::cue { color: red; }\n\n"
+        "00:01.000 --> 00:02.250\nA tiny cue.\n"
+    )
+    assert len(vtt) == 1 and vtt[0].start_s == 1.0 and vtt[0].end_s == 2.25
