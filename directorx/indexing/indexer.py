@@ -529,28 +529,49 @@ class HybridVideoIndexer:
 
         for offset in range(0, len(pending), self.batch_size):
             batch = pending[offset : offset + self.batch_size]
-            captions = await self.captioner.caption_batch(batch)
-            missing = [scene.id for scene in batch if scene.id not in captions]
-            if missing:
-                raise ValueError(
-                    f"Dense captioner omitted scene ids: {', '.join(missing[:8])}"
-                )
-            cached.update(captions)
-            checkpoint = {
-                scene.id: {
-                    "signature": self._scene_signature(scene),
-                    "dense_caption": cached[scene.id],
-                }
-                for scene in scenes
-                if scene.id in cached
-            }
-            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = checkpoint_path.with_suffix(".tmp")
-            temporary.write_text(
-                json.dumps(checkpoint, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            temporary.replace(checkpoint_path)
+            single = getattr(self.captioner, "caption_one", None)
+            for index, scene in enumerate(batch):
+                if callable(single):
+                    caption = await single(scene)
+                else:
+                    # Legacy batch fakes may identify scenes by their position
+                    # in each batch. Preserve the outer batch contract.
+                    captions = await self.captioner.caption_batch(batch)
+                    for item in batch[index:]:
+                        value = captions.get(item.id)
+                        if not isinstance(value, str) or not value.strip():
+                            raise ValueError(
+                                f"Dense captioner omitted scene {item.id} "
+                                "or returned no text"
+                            )
+                        cached[item.id] = value.strip()
+                    self._write_caption_checkpoint(checkpoint_path, scenes, cached)
+                    break
+                if not isinstance(caption, str) or not caption.strip():
+                    raise ValueError(
+                        f"Dense captioner omitted scene {scene.id} or returned no text"
+                    )
+                cached[scene.id] = caption.strip()
+                self._write_caption_checkpoint(checkpoint_path, scenes, cached)
         return cached
+
+    def _write_caption_checkpoint(
+        self,
+        checkpoint_path: Path,
+        scenes: list[Scene],
+        cached: dict[str, str],
+    ) -> None:
+        self._write_checkpoint(
+            checkpoint_path,
+            {
+                item.id: {
+                    "signature": self._scene_signature(item),
+                    "dense_caption": cached[item.id],
+                }
+                for item in scenes
+                if item.id in cached
+            },
+        )
 
     async def _tag_with_checkpoint(
         self, scenes: list[Scene], checkpoint_path: Path
@@ -574,28 +595,56 @@ class HybridVideoIndexer:
 
         for offset in range(0, len(pending), self.batch_size):
             batch = pending[offset : offset + self.batch_size]
-            tags = await self.tagger.tag_batch(batch)
-            missing = [scene.id for scene in batch if scene.id not in tags]
-            if missing:
-                raise ValueError(
-                    f"Scene tagger omitted scene ids: {', '.join(missing[:8])}"
-                )
-            cached.update(tags)
-            checkpoint = {
-                scene.id: {
-                    "signature": self._tag_signature(scene),
-                    "tags": cached[scene.id].model_dump(mode="json"),
-                }
-                for scene in scenes
-                if scene.id in cached
-            }
-            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = checkpoint_path.with_suffix(".tmp")
-            temporary.write_text(
-                json.dumps(checkpoint, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            temporary.replace(checkpoint_path)
+            single = getattr(self.tagger, "tag_one", None)
+            for index, scene in enumerate(batch):
+                if callable(single):
+                    tags = SceneTags.model_validate(await single(scene))
+                else:
+                    batch_tags = await self.tagger.tag_batch(batch)
+                    for item in batch[index:]:
+                        if item.id not in batch_tags:
+                            raise ValueError(f"Scene tagger omitted scene {item.id}")
+                        cached[item.id] = SceneTags.model_validate(batch_tags[item.id])
+                    self._write_tag_checkpoint(checkpoint_path, scenes, cached)
+                    break
+                cached[scene.id] = tags
+                self._write_tag_checkpoint(checkpoint_path, scenes, cached)
         return cached
+
+    def _write_tag_checkpoint(
+        self,
+        checkpoint_path: Path,
+        scenes: list[Scene],
+        cached: dict[str, SceneTags],
+    ) -> None:
+        self._write_checkpoint(
+            checkpoint_path,
+            {
+                item.id: {
+                    "signature": self._tag_signature(item),
+                    "tags": cached[item.id].model_dump(mode="json"),
+                }
+                for item in scenes
+                if item.id in cached
+            },
+        )
+
+    @staticmethod
+    def _write_checkpoint(path: Path, payload: dict[str, object]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, raw_path = tempfile.mkstemp(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+        )
+        os.close(descriptor)
+        temporary = Path(raw_path)
+        try:
+            temporary.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _scene_signature(scene: Scene) -> str:

@@ -86,7 +86,7 @@ class OpenAICompatibleDenseCaptioner:
 
         async def caption(scene: Scene) -> tuple[str, str]:
             async with semaphore:
-                return scene.id, await self._caption_one(scene)
+                return scene.id, await self.caption_one(scene)
 
         output: dict[str, str] = {}
         for offset in range(0, len(scenes), 64):
@@ -96,7 +96,7 @@ class OpenAICompatibleDenseCaptioner:
                 output[scene_id] = dense_caption
         return output
 
-    async def _caption_one(self, scene: Scene) -> str:
+    async def caption_one(self, scene: Scene) -> str:
         frames = self._select_frames(scene)
         if not frames:
             raise ValueError(f"Scene {scene.id} has no readable keyframes")

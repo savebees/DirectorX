@@ -187,3 +187,19 @@ def test_invalid_limits_raise_and_empty_text_returns_no_cues() -> None:
     with pytest.raises(ValueError):
         build_subtitle_cues(_segment("hello"), max_lines=0)
     assert build_subtitle_cues(_segment("   ")) == []
+
+
+def test_punctuation_tail_does_not_erase_the_last_visible_cue() -> None:
+    text = "First sentence. Second sentence, then more words."
+    segment = _segment(
+        text,
+        duration=8.0,
+        word_timings=[
+            SubtitleWordTiming(text=word, start_s=float(i), end_s=float(i) + 0.9)
+            for i, word in enumerate(text.split())
+        ],
+    )
+    cues = build_subtitle_cues(segment, min_duration_s=0)
+    assert all(cue.end_s - cue.start_s > 0 for cue in cues)
+    assert all(cue.text.strip() for cue in cues)
+    assert "".join("".join(cue.text.split()) for cue in cues) == "".join(text.split())

@@ -134,8 +134,10 @@ class OpenAICompatibleScreenwriterModel:
         "narration for each beat. The narration should be natural to speak, "
         "dramatically coherent, and faithful to the source. Return one narration "
         "record for every screenplay beat and cite only supplied evidence scene IDs."
-        " Compose one continuous voice-over with setup, escalation, turn, and payoff, "
-        "then return it as ordered beat records without isolated taglines. The "
+        " Compose one continuous voice-over; include narrative progression when the "
+        "evidence and available time support it, but for a brief observation or "
+        "still-life montage, keep a clear focus rather than inventing a turn or "
+        "payoff. Return ordered beat records without isolated taglines. The "
         "application derives full_narration from those records, so do not duplicate "
         "the same script in full_narration. Narration fields contain spoken words "
         "only: never include parenthetical stage directions, shot notes, title-card "
@@ -237,7 +239,15 @@ class OpenAICompatibleScreenwriterModel:
             "duration require it; for a short excerpt or fewer summaries, use only "
             "as many beats as available sequences permit. Never reuse a sequence "
             "to reach a beat count. "
-            "Prefer 2 or 3 consecutive source "
+            + (
+                "For a single available sequence, write one coherent beat with "
+                "the whole narration in that beat's window. One source shot or "
+                "excerpt should not be padded with repetitive narration; use the "
+                "spare title hold on the final verified image. "
+                if len(story_summary.sequences) == 1 and target_duration_s < 30
+                else ""
+            )
+            + "Prefer 2 or 3 consecutive source "
             "sequences in a beat when they provide useful visual variety. Reserve "
             f"at most {self.max_title_duration_s:.1f} seconds of total edit time "
             "for the final beat, including any closing title (prefer the shorter of "
@@ -300,7 +310,8 @@ class OpenAICompatibleScreenwriterModel:
             for beat_id, scenes in evidence_by_beat.items()
         )
         length_instruction = ""
-        if self.narration_language.lower() in {"zh", "zh-cn", "zh-hans"}:
+        chinese = self.narration_language.lower() in {"zh", "zh-cn", "zh-hans"}
+        if chinese and self.max_title_duration_s >= 8.0:
             minimum = round(screenplay.target_duration_s * 2.2)
             maximum = round(screenplay.target_duration_s * 3.0)
             preferred = round(screenplay.target_duration_s * 2.5)
@@ -338,12 +349,14 @@ class OpenAICompatibleScreenwriterModel:
                 if voice_budget_s
                 else ""
             )
-            + "Compose one continuous story with explicit sentence-to-sentence "
-            "continuity, a setup, escalation, turn, and payoff. Return it in order as "
+            + "Compose one continuous voice-over with sentence-to-sentence "
+            "continuity. When the available evidence and time support a complete "
+            "story, include a setup, turn and payoff; do not force a plot onto a "
+            "brief observation or montage. Return it in order as "
             "one narration entry for every screenplay beat. Leave full_narration "
             "empty because the application derives it from those entries. Keep each "
             "passage natural for spoken delivery and appropriate to the beat's "
-            "duration. Do not write isolated taglines. "
+            "duration. Avoid disconnected taglines; keep one coherent focus. "
             "Use only the supplied evidence and do not invent facts, motives, or "
             "events. Cite the evidence_scene_ids used for each narration. Every "
             "cited scene must come from that beat's supplied evidence."
@@ -398,7 +411,11 @@ class OpenAICompatibleScreenwriterModel:
         draft.full_narration = joined
         if self.narration_language.lower() in {"zh", "zh-cn", "zh-hans"}:
             character_count = len(re.findall(r"[\u4e00-\u9fff]", joined))
-            minimum = round(screenplay.target_duration_s * 1.8)
+            minimum = (
+                round(screenplay.target_duration_s * 1.8)
+                if self.max_title_duration_s >= 8.0
+                else 4
+            )
             maximum = round(screenplay.target_duration_s * 4.0)
             if not minimum <= character_count <= maximum:
                 raise ValueError(
@@ -1283,12 +1300,12 @@ vague adjectives, and speculative labels."""
 
         async def tag(scene: Scene) -> tuple[str, SceneTags]:
             async with semaphore:
-                return await self._tag_one(scene)
+                return scene.id, await self.tag_one(scene)
 
         results = await asyncio.gather(*(tag(scene) for scene in scenes))
         return {scene_id: tags for scene_id, tags in results}
 
-    async def _tag_one(self, scene: Scene) -> tuple[str, SceneTags]:
+    async def tag_one(self, scene: Scene) -> SceneTags:
         request = (
             f"Scene ID: {scene.id}\n"
             f"Transcript: {scene.transcript or '(none)'}\n"
@@ -1317,7 +1334,7 @@ vague adjectives, and speculative labels."""
                     validation_retries=1,
                     validate=self._validate_tags,
                 )
-                return scene.id, tags
+                return tags
             except Exception as error:
                 status = getattr(error, "status_code", None)
                 if (

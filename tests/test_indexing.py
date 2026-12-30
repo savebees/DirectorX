@@ -565,3 +565,52 @@ def test_clip_index_refuses_an_invalid_window(tmp_path: Path) -> None:
         asyncio.run(indexer.build(source, window={"start_s": -1, "end_s": 1}))
     with pytest.raises(ValueError, match="outside the source video"):
         asyncio.run(indexer.build(source, window={"start_s": 10, "end_s": 12}))
+
+
+def test_retry_checkpoint_keeps_only_real_observations_after_partial_failure(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "movie.mp4"
+    _make_video(source, duration=8)
+    checkpoint = tmp_path / "dense-captions-v1.json"
+
+    class FlakyCaptioner:
+        def __init__(self) -> None:
+            self.pending_fail = True
+            self.calls = 0
+
+        async def caption_one(self, scene: Scene) -> str:
+            self.calls += 1
+            if self.pending_fail and scene.id == "scene-00001":
+                raise RuntimeError("rate limited")
+            return f"real observed scene {scene.id}"
+
+    class Tagger:
+        async def tag_one(self, scene: Scene) -> SceneTags:
+            return SceneTags(caption=scene.dense_caption, short_summary="Observed.")
+
+    captioner = FlakyCaptioner()
+    scenes = [
+        Scene(id="scene-00000", source_range=TimeRange(start_s=0, end_s=4), caption=""),
+        Scene(id="scene-00001", source_range=TimeRange(start_s=4, end_s=8), caption=""),
+    ]
+    indexer = HybridVideoIndexer(
+        cache_dir=tmp_path / "index-cache",
+        shot_detector=None,
+        scene_grouper=None,
+        transcriber=None,
+        keyframe_extractor=None,
+        captioner=captioner,
+        tagger=Tagger(),
+        embedding_provider=HashingEmbeddingProvider(dimension=8),
+    )
+    with pytest.raises(RuntimeError, match="rate limited"):
+        asyncio.run(indexer._caption_with_checkpoint(scenes, checkpoint))
+    first = json.loads(checkpoint.read_text(encoding="utf-8"))
+    assert set(first) == {"scene-00000"}
+    assert first["scene-00000"]["dense_caption"] == "real observed scene scene-00000"
+    captioner.pending_fail = False
+    result = asyncio.run(indexer._caption_with_checkpoint(scenes, checkpoint))
+    assert set(result) == {"scene-00000", "scene-00001"}
+    assert captioner.calls == 3
+    assert set(json.loads(checkpoint.read_text(encoding="utf-8"))) == set(result)

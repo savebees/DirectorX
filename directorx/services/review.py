@@ -207,6 +207,35 @@ class OpenAICompatibleReviewModel:
             validation_retries=self.validation_retries,
         )
 
+    async def inspect_structured(
+        self,
+        duration_s: float,
+        frames: list[GroundingFrame],
+        *,
+        context: ReviewContext | None = None,
+        revision_feedback: str | None = None,
+    ) -> ReviewReport:
+        """Outer retry keeps a failed rate-limited request from discarding
+        successful feedback from an earlier review. The same validation and
+        model contract are enforced; no unverified report is returned."""
+        last_error: Exception | None = None
+        for attempt in range(self.diagnostic_retries + 1):
+            try:
+                if attempt and revision_feedback:
+                    context = (context or ReviewContext()).model_copy(
+                        update={"narrative_angle": revision_feedback}
+                    )
+                return await self.inspect(duration_s, frames, context=context)
+            except Exception as error:
+                last_error = error
+                if (
+                    getattr(error, "status_code", None) != 429
+                    or attempt >= self.diagnostic_retries
+                ):
+                    raise
+                await asyncio.sleep(min(8.0, 2.0 * (2**attempt)))
+        raise last_error or RuntimeError("No review response")
+
     @staticmethod
     def _data_url(path: Path) -> str:
         try:

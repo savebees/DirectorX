@@ -282,6 +282,27 @@ def build_subtitle_cues(
     if not groups:
         return []
     boundaries = _cue_boundaries(groups, duration_s, segment.word_timings)
+    # Whitespace is part of a spoken phrase but has no visible glyphs. Give
+    # non-whitespace display time priority, including at the very end of an
+    # utterance. Preserve shown text and never borrow time from a later beat.
+    visible_chars = [len(re.sub(r"\s+", "", group)) for group in groups]
+    if (
+        visible_chars
+        and visible_chars[-1] == 0
+        and any(count > 0 for count in visible_chars)
+        and segment.word_timings
+        and boundaries[-1][1] > boundaries[-1][0]
+    ):
+        # A punctuation-only tail can have a zero-width TTS word event.
+        # With word-timed speech, give the final visible cue the real audio
+        # tail instead of emitting subtitle lines no reader can see.
+        last_visible = max(index for index, count in enumerate(visible_chars) if count)
+        boundaries[last_visible] = (
+            boundaries[last_visible][0],
+            boundaries[-1][1],
+        )
+        for index in range(last_visible + 1, len(boundaries)):
+            boundaries[index] = (boundaries[-1][1], boundaries[-1][1])
     cues: list[SubtitleCue] = []
     previous_end = 0.0
     for (start_s, end_s), group in zip(boundaries, groups, strict=True):

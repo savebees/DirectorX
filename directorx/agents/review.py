@@ -100,6 +100,7 @@ class ReviewAgent:
             raise ValueError("Review can only execute its own tasks")
         staging_dir: Path | None = None
         report: ReviewReport | None = None
+        previous_feedback = ""
         try:
             video_path = self._load_video(task)
             context = self._load_edit_context(task)
@@ -112,33 +113,20 @@ class ReviewAgent:
             destination = artifacts_dir or self.artifacts_dir
             if destination is None:
                 raise ValueError("Review requires a configured artifacts directory")
-            attempts = (
-                min(getattr(self.model, "diagnostic_retries", 0), 2) + 1
-                if review_context is not None
+            diagnostic_model = callable(getattr(self.model, "inspect_structured", None))
+            configured_attempts = (
+                min(int(getattr(self.model, "diagnostic_retries", 0)), 2) + 1
+                if getattr(self.model, "diagnostic_retries", 0) > 0
+                and (diagnostic_model or review_context is not None)
                 else 1
             )
+            attempts = configured_attempts if diagnostic_model else 1
             for report_attempt in range(attempts):
                 destination.mkdir(parents=True, exist_ok=True)
                 report_path = destination / "review.json"
                 if report_path.exists():
                     raise FileExistsError(report_path)
                 staging_dir = Path(tempfile.mkdtemp(dir=destination, prefix=".review."))
-                if report_attempt and review_context is not None:
-                    assert report is not None
-                    feedback = (
-                        "Previous reviewer feedback, not evidence of a visual defect: "
-                        + "; ".join(
-                            f"{issue.description} (beat {issue.beat_id})"
-                            for issue in report.issues
-                        )
-                        + ". Preserve the full spoken story. Do not demand cutting "
-                        "footage below the measured speech duration plus breathing "
-                        "room, or reducing speech to fit below existing footage. "
-                        "A final title hold is not a visible corruption."
-                    )
-                    review_context = review_context.model_copy(
-                        update={"narrative_angle": feedback}
-                    )
                 quality_issues: list[ReviewIssue] = []
                 if self.quality_checker is not None:
                     quality_issues = await self.quality_checker.inspect(
@@ -154,9 +142,24 @@ class ReviewAgent:
                         issues=quality_issues,
                     )
                 else:
-                    report = await self.run(
-                        video_path, staging_dir, context=review_context
-                    )
+                    if not diagnostic_model:
+                        report = await self.run(
+                            video_path, staging_dir, context=review_context
+                        )
+                    else:
+                        frames = await self.frame_extractor.extract(
+                            video_path,
+                            staging_dir,
+                            max_frames=self.max_frames,
+                        )
+                        report = ReviewReport.model_validate(
+                            await self.model.inspect_structured(
+                                await asyncio.to_thread(_probe_duration, video_path),
+                                frames,
+                                context=review_context,
+                                revision_feedback=previous_feedback or None,
+                            )
+                        )
                 if (
                     not report.passed
                     and context is not None
@@ -167,7 +170,7 @@ class ReviewAgent:
                         for issue in report.issues
                     )
                 ):
-                    if report_attempt + 1 == attempts:
+                    if report_attempt + 1 == configured_attempts:
                         raise StructuredOutputError(
                             "Reviewer proposed impossible duration minimums after "
                             f"{attempts} attempt(s): {report.summary}"
@@ -175,6 +178,13 @@ class ReviewAgent:
                     if staging_dir:
                         shutil.rmtree(staging_dir, ignore_errors=True)
                     staging_dir = None
+                    if diagnostic_model:
+                        previous_feedback = (
+                            "The reviewer proposed shrinking footage/speech below a "
+                            "timeline minimum. Suggest shorter wording for an actual "
+                            "rewrite, or a different verified source range; do not "
+                            "shorten existing footage without grounding evidence."
+                        )
                     continue
                 temporary = staging_dir / "review.json"
                 temporary.write_text(
