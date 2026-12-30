@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,31 @@ def test_review_agent_persists_successful_report_and_uses_one_model_call(
         (tmp_path / "coordination" / "tasks" / "review-001.result.json").read_text()
     )
     assert set(payload) == {"task_id", "agent", "status", "summary", "output_artifacts"}
+
+
+def test_successful_review_fails_when_persisted_report_disappears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("directorx.agents.review._probe_duration", lambda _: 10.0)
+    runtime = CoordinationRuntime(tmp_path / "coordination")
+    task = _task(_video(tmp_path))
+    runtime.delegate(AgentRole.DIRECTOR, task)
+    original_replace = os.replace
+
+    def remove_after_replace(source, destination):
+        original_replace(source, destination)
+        Path(destination).unlink()
+
+    import directorx.agents.review as review_module
+
+    monkeypatch.setattr(review_module.os, "replace", remove_after_replace)
+    result = asyncio.run(
+        ReviewAgent(
+            FixedReviewModel(), FixedReviewFrameExtractor(_frames(tmp_path))
+        ).run_task(task, runtime, tmp_path / "artifacts")
+    )
+    assert result.status == "blocked"
+    assert "Review report did not remain" in result.summary
 
 
 def test_review_issues_return_blocked_but_persist_report(

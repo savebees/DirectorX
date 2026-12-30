@@ -197,6 +197,10 @@ class ReviewAgent:
                     report.model_dump_json(indent=2) + "\n", encoding="utf-8"
                 )
                 os.replace(temporary, report_path)
+                if not report_path.is_file():
+                    raise RuntimeError(
+                        "Review report did not remain at its output path"
+                    )
                 shutil.rmtree(staging_dir, ignore_errors=True)
                 staging_dir = None
                 break
