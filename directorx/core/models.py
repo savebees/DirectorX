@@ -263,6 +263,7 @@ class ShotRequest(BaseModel):
     visual_query: str
     mood: str
     target_duration_s: float = Field(gt=0)
+    narration_duration_s: float | None = Field(default=None, gt=0)
     source_sequence_ids: list[str]
     evidence_scene_ids: list[str]
 

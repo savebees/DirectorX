@@ -370,10 +370,10 @@ def test_director_delegates_grounding_and_agent_persists_its_result(
         ArtifactRef(name="grounding-manifest", path=manifest_path)
     ]
     assert manifest.source_video == tmp_path / "movie.mp4"
-    assert manifest.target_duration_s == 12
+    assert manifest.target_duration_s == 11
     assert manifest.source_duration_s == 11
     assert manifest.clips[0].source_range == TimeRange(start_s=9, end_s=20)
-    assert manifest.clips[0].target_duration_s == 12
+    assert manifest.clips[0].target_duration_s == 11
     assert manifest.clips[0].source_scene_ids == ["scene-0001", "scene-0002"]
     assert len(manifest.clips[0].evidence_timestamps_s) == 2
     assert [call[0] for call in model.calls] == ["locate", "locate", "refine"]
@@ -577,8 +577,62 @@ def test_qwen_grounding_vlm_uses_timestamped_frames_and_role_prompts(
     )
     user_content = completions.calls[0]["messages"][1]["content"]
     assert "frame-1=12.000000s" in user_content[0]["text"]
+    assert (
+        "Preferred footage duration for this grounding call: 12.000000s"
+        in (user_content[0]["text"])
+    )
     assert user_content[2]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     assert completions.calls[0]["response_format"] == {"type": "json_object"}
+
+
+def test_grounding_prefers_measured_narration_for_source_duration(
+    tmp_path: Path,
+) -> None:
+    paths = _source_artifacts(tmp_path)
+    # The beat includes a title hold; the requested footage follows narration.
+    storyboard = Storyboard.model_validate_json(
+        paths["storyboard"].read_text(encoding="utf-8")
+    )
+    storyboard.beats[0].target_duration_s = 20
+    storyboard.target_duration_s = 20
+    paths["storyboard"].write_text(storyboard.model_dump_json(), encoding="utf-8")
+    narration = NarrationManifest(
+        segments=[
+            NarrationSegment(
+                beat_id="beat-1",
+                text="Then every light went out.",
+                audio_path=tmp_path / "narration" / "beat-1.wav",
+                target_duration_s=20,
+                duration_s=8.5,
+            )
+        ],
+        target_duration_s=20,
+        duration_s=8.5,
+    )
+    paths["narration"].write_text(narration.model_dump_json(), encoding="utf-8")
+    model = FixedGroundingModel()
+    result = asyncio.run(
+        DirectorAgent(
+            CoordinationRuntime(tmp_path / "coordination"),
+            FootageAnalystAgent(UnusedIndexer()),
+            artifacts_dir=tmp_path / "artifacts",
+            grounding_agent=_agent(model, FakeFrameExtractor()),
+        ).run_grounding_task(_task(paths))
+    )
+
+    assert result.status == "completed"
+    manifest = GroundingManifest.model_validate_json(
+        (tmp_path / "artifacts" / "grounding.json").read_text(encoding="utf-8")
+    )
+    assert manifest.clips[0].target_duration_s == 8.5
+    assert manifest.target_duration_s == 8.5
+    assert manifest.clips[0].source_range == TimeRange(start_s=9.25, end_s=17.75)
+    assert manifest.clips[0].evidence_frame_ids == [
+        "candidate-0001-refine-0001",
+        "candidate-0001-refine-0003",
+    ]
+    assert manifest.clips[0].evidence_timestamps_s == [10, 16.999]
+    assert model.calls[-1][1].narration_duration_s == 8.5
 
 
 def test_qwen_grounding_clamps_only_serialization_rounding_at_candidate_edges(

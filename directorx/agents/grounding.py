@@ -236,6 +236,11 @@ class GroundingAgent:
             limit=self.candidate_limit,
             padding_s=self.candidate_padding_s,
         )
+        # Ground only as much footage as the measured narration beat needs; the
+        # remaining duration belongs to the final title hold, not a source flip.
+        requested_duration_s = shot.target_duration_s
+        if shot.narration_duration_s is not None:
+            requested_duration_s = min(requested_duration_s, shot.narration_duration_s)
         localized: list[tuple[GroundingCandidate, GroundingDecision]] = []
         for candidate in candidates:
             candidate_source = candidate.source_video or index.video_path
@@ -281,7 +286,11 @@ class GroundingAgent:
                 prefix=f"{candidate.id}-refine",
             )
             decision = GroundingDecision.model_validate(
-                await self.model.refine(shot, refinement_candidate, frames)
+                await self.model.refine(
+                    shot,
+                    refinement_candidate,
+                    frames,
+                )
             )
             self._validate_decision(decision, refinement_candidate, frames)
             if decision.matched:
@@ -291,7 +300,7 @@ class GroundingAgent:
                 source_range = self._expand_verified_context(
                     source_range,
                     candidate.source_range,
-                    shot.target_duration_s,
+                    requested_duration_s,
                 )
                 source_scene_ids = [
                     scene.id
@@ -309,7 +318,9 @@ class GroundingAgent:
                     source_scene_ids=source_scene_ids,
                     source_range=source_range,
                     source_video=candidate_source,
-                    target_duration_s=shot.target_duration_s,
+                    target_duration_s=min(
+                        source_range.duration_s, requested_duration_s
+                    ),
                     confidence=decision.confidence,
                     evidence_frame_ids=decision.evidence_frame_ids,
                     evidence_timestamps_s=[
@@ -776,6 +787,9 @@ class GroundingAgent:
                         ),
                         mood=beat.mood,
                         target_duration_s=target_duration_s,
+                        narration_duration_s=(
+                            segment.duration_s if segment is not None else None
+                        ),
                         source_sequence_ids=[sequence_id],
                         evidence_scene_ids=evidence_group,
                     )

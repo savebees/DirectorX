@@ -228,6 +228,11 @@ class OpenAICompatibleGroundingModel:
             candidate,
             frames,
             "grounding_location",
+            requested_duration_s=(
+                shot.narration_duration_s
+                if shot.narration_duration_s is not None
+                else shot.target_duration_s
+            ),
         )
 
     async def refine(
@@ -242,6 +247,11 @@ class OpenAICompatibleGroundingModel:
             candidate,
             frames,
             "grounding_refinement",
+            requested_duration_s=(
+                shot.narration_duration_s
+                if shot.narration_duration_s is not None
+                else shot.target_duration_s
+            ),
         )
 
     async def _complete(
@@ -251,6 +261,8 @@ class OpenAICompatibleGroundingModel:
         candidate: GroundingCandidate,
         frames: list[GroundingFrame],
         schema_name: str,
+        *,
+        requested_duration_s: float,
     ) -> GroundingDecision:
         if not frames:
             raise ValueError("Grounding VLM requires timestamped frames")
@@ -268,6 +280,11 @@ class OpenAICompatibleGroundingModel:
             f"Story content: {shot.story_content}\n"
             f"Narration: {shot.narration_text}\n"
             f"Mood: {shot.mood}\n"
+            f"Preferred footage duration for this grounding call: "
+            f"{requested_duration_s:.6f}s. Prefer a source range of approximately "
+            "this duration that the visible evidence actually supports. It may "
+            "be shorter when only fewer verified seconds exist in the candidate. "
+            "Do not extend facts or range coverage beyond the supported moment.\n"
             f"Candidate anchor scene: {candidate.anchor_scene_id}\n"
             f"Candidate scene IDs: {', '.join(candidate.scene_ids)}\n"
             f"Candidate source range: {candidate.source_range.start_s:.6f}s to "
