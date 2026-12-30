@@ -1896,7 +1896,7 @@ def test_connectivity_check_uses_minimal_requests_and_safe_errors(
     report = wb.check_model_connections(project["id"])
     assert report["call_count"] == 2 and report["attempted"] == 2
     assert [item["status"] for item in report["results"]] == ["reachable", "reachable"]
-    assert [call["max_tokens"] for call in calls] == [1, 1]
+    assert [call["max_tokens"] for call in calls] == [24, 24]
     assert len(calls[0]["messages"][0]["content"]) == len("Reply OK.")
     assert any(
         part["type"] == "image_url" for part in calls[1]["messages"][0]["content"]
@@ -2008,3 +2008,64 @@ def test_model_check_http_is_explicit_origin_protected_and_skips_keys(
     finally:
         server.shutdown()
         wb.close()
+
+
+def test_connectivity_vlm_probe_uses_decodable_image_and_distinguishes_bad_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import base64
+    import io
+    import json
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from directorx.config import AppConfig
+    from directorx.services import connectivity
+
+    config = AppConfig.load(Path.cwd() / "config.toml")
+    monkeypatch.setenv(config.vlm.api_key_env, "not-a-real-key")
+    content = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=self)
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+        async def create(self, **kwargs):
+            content.append(kwargs["messages"][0]["content"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))]
+            )
+
+    monkeypatch.setattr("openai.AsyncOpenAI", Client)
+    report = asyncio.run(
+        connectivity._probe_provider("VLM", config.vlm, vision=True, timeout_s=15)
+    )
+    assert report["status"] == "reachable"
+    image_url = next(
+        part["image_url"]["url"] for part in content[0] if part["type"] == "image_url"
+    )
+    raw = base64.b64decode(image_url.split(",", 1)[1])
+    with Image.open(io.BytesIO(raw)) as image:
+        assert image.format == "PNG" and image.size == (64, 64)
+        image.load()
+
+    class Rejected(Exception):
+        status_code = 400
+        response = SimpleNamespace(status_code=400)
+
+    class BadRequestClient(Client):
+        async def create(self, **kwargs):
+            raise Rejected("Cannot parse model answer")
+
+    monkeypatch.setattr("openai.AsyncOpenAI", BadRequestClient)
+    report = asyncio.run(
+        connectivity._probe_provider("VLM", config.vlm, vision=True, timeout_s=15)
+    )
+    assert report["status"] == "failed" and report["kind"] == "request_rejected"
+    assert "Cannot parse" not in json.dumps(report)

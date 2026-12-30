@@ -69,6 +69,7 @@ class MediaWorkbench:
         )
         self._query_lock = threading.RLock()
         self._mutation_lock = threading.Lock()
+        self._model_check_lock = threading.Lock()
         self._analysis_lock = threading.Lock()
         self._processed_since_start = 0
         self._folder_cache: list[dict[str, Any]] | None = None
@@ -929,7 +930,14 @@ class MediaWorkbench:
             config = AppConfig.load(config_file)
         except (OSError, ValueError) as exc:
             raise ValueError(f"Could not load configuration: {exc}") from exc
-        return asyncio.run(check_connections(config))
+        if not self._model_check_lock.acquire(blocking=False):
+            raise ValueError(
+                "A model connection test is already in progress; wait for its result"
+            )
+        try:
+            return asyncio.run(check_connections(config))
+        finally:
+            self._model_check_lock.release()
 
     def preflight_project(
         self, project_id: str, *, config_path: str | None = None
