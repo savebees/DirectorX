@@ -222,9 +222,9 @@ class OpenAICompatibleReviewModel:
         for attempt in range(self.diagnostic_retries + 1):
             try:
                 if attempt and revision_feedback:
-                    context = (context or ReviewContext()).model_copy(
-                        update={"narrative_angle": revision_feedback}
-                    )
+                    context = (
+                        context or ReviewContext(title="Review revision")
+                    ).model_copy(update={"narrative_angle": revision_feedback})
                 return await self.inspect(duration_s, frames, context=context)
             except Exception as error:
                 last_error = error

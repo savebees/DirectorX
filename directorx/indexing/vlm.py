@@ -144,7 +144,18 @@ class OpenAICompatibleDenseCaptioner:
         content = message.content
         if not isinstance(content, str) or not content.strip():
             raise ValueError("VLM response contained no text")
-        return content
+        # A gateway may leak a reasoning marker or Markdown fence as visible
+        # content despite the prompt. Keep the actual visual observation,
+        # not untrusted markup or a leak that would poison scene tags/search.
+        trimmed = content.strip()
+        if trimmed.casefold().startswith("```"):
+            lines = trimmed.splitlines()
+            if len(lines) >= 2 and lines[-1].strip() == "```":
+                trimmed = "\n".join(lines[1:-1]).strip()
+        trimmed = trimmed.replace("<think>", "").strip()
+        if not trimmed:
+            raise ValueError("VLM response contained no visible description")
+        return trimmed
 
     def _select_frames(self, scene: Scene) -> list[Path]:
         frames = [frame.path for frame in scene.keyframes]

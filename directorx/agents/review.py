@@ -186,6 +186,12 @@ class ReviewAgent:
                             "shorten existing footage without grounding evidence."
                         )
                     continue
+                if report_attempt + 1 < attempts:
+                    # Only retry an actual review outcome when there is still a
+                    # usable brief. Never retry a transport failure together
+                    # with an accepted verdict, or return the earlier verdict
+                    # after a later failed review.
+                    break
                 temporary = staging_dir / "review.json"
                 temporary.write_text(
                     report.model_dump_json(indent=2) + "\n", encoding="utf-8"
@@ -194,6 +200,9 @@ class ReviewAgent:
                 shutil.rmtree(staging_dir, ignore_errors=True)
                 staging_dir = None
                 break
+            if report is not None and report_attempt + 1 < attempts and staging_dir:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                staging_dir = None
             if report is None:
                 raise RuntimeError("Narrative review did not produce a report")
         except Exception as exc:

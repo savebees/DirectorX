@@ -59,6 +59,22 @@ def test_vlm_returns_plain_text_and_sends_images(tmp_path: Path) -> None:
     assert image_part["image_url"]["url"].startswith("data:image/jpeg;base64,")
 
 
+def test_vlm_strips_markdown_and_leaked_reasoning_label(tmp_path: Path) -> None:
+    capture = OpenAICompatibleDenseCaptioner._message_text(
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        refusal=None,
+                        content="```text\n<think>A man holds a metal object.\n```",
+                    )
+                )
+            ]
+        )
+    )
+    assert capture == "A man holds a metal object."
+
+
 def test_vlm_requires_runtime_secret(monkeypatch) -> None:
     monkeypatch.delenv("VLM_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="VLM_API_KEY"):
