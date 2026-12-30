@@ -282,6 +282,25 @@ def build_subtitle_cues(
     if not groups:
         return []
     boundaries = _cue_boundaries(groups, duration_s, segment.word_timings)
+    if (
+        not segment.word_timings
+        and duration_s > 0
+        and boundaries
+        and sum(end > start for start, end in boundaries) > 1
+    ):
+        # The proportional allocator assigns a final short word 0s when a
+        # punctuation-delimited cue falls over the narration audio end. That
+        # line is never displayable, regardless of the minimum-duration hint.
+        # Repartition by visible reading load within the exact same audio span,
+        # keeping every word and the original punctuation. Do not change times
+        # when trustworthy word timestamps govern the actual speech.
+        weights = [len(re.sub(r"\s+", "", group)) for group in groups]
+        total = sum(weights)
+        if total:
+            edges = [0.0]
+            for weight in weights:
+                edges.append(edges[-1] + duration_s * weight / total)
+            boundaries = list(zip(edges[:-1], edges[1:], strict=True))
     # Whitespace is part of a spoken phrase but has no visible glyphs. Give
     # non-whitespace display time priority, including at the very end of an
     # utterance. Preserve shown text and never borrow time from a later beat.

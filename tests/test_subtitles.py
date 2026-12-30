@@ -203,3 +203,17 @@ def test_punctuation_tail_does_not_erase_the_last_visible_cue() -> None:
     assert all(cue.end_s - cue.start_s > 0 for cue in cues)
     assert all(cue.text.strip() for cue in cues)
     assert "".join("".join(cue.text.split()) for cue in cues) == "".join(text.split())
+
+
+def test_unworded_voice_does_not_give_the_last_two_lines_zero_time() -> None:
+    text = (
+        "In warm golden light, an older man holds an ornate staff. "
+        "A man with a forehead device sits, his fingers interlaced. "
+        "Then, at a cluttered desk, a man with a mechanical eye patch "
+        "sits while a woman stands nearby."
+    )
+    cues = build_subtitle_cues(_segment(text, 11.858667))
+    assert len(cues) >= 6
+    assert all(cue.end_s > cue.start_s for cue in cues)
+    assert cues[-1].end_s == pytest.approx(11.858667)
+    assert "".join("".join(cue.text.split()) for cue in cues) == "".join(text.split())
