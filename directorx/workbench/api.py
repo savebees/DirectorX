@@ -16,6 +16,7 @@ from directorx.media import MediaAsset, MediaImportError, MediaLibrary
 from directorx.media.catalog_search import query_terms, search_catalog, search_cues
 from directorx.workbench.archive import export_archive, plan_restore, restore_archive
 from directorx.workbench.clips import ClipService
+from directorx.workbench.exports import ExportService
 from directorx.workbench.preflight import preflight_project
 from directorx.workbench.tasks import ProjectTasks
 
@@ -75,6 +76,7 @@ class MediaWorkbench:
         self.state_directory.mkdir(parents=True, exist_ok=True)
         self.clips = ClipService(self)
         self.tasks = ProjectTasks(self)
+        self.exports = ExportService(self)
         self.state.initialized.set()
         if background:
             self._start_worker()
@@ -102,6 +104,7 @@ class MediaWorkbench:
         self.state.worker.start()
 
     def close(self) -> None:
+        self.exports.close()
         self.state.closing.set()
         if self.state.worker:
             self.state.worker.join(timeout=1)
@@ -930,6 +933,16 @@ class MediaWorkbench:
             write=True,
         )
 
+    def run_export(self, run_id: str) -> dict[str, Any]:
+        """Start or inspect an opt-in local 720p review export."""
+        return self.exports.start(run_id)
+
+    def run_export_status(self, run_id: str) -> dict[str, Any]:
+        return self.exports.record(run_id)
+
+    def run_export_path(self, run_id: str) -> Path:
+        return self.exports.path(run_id)
+
     def export_archive(self) -> dict[str, Any]:
         return export_archive(self.library, self)
 
@@ -1176,6 +1189,22 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     raise KeyError("Final video is no longer available")
                 self._file_response(video_path, "video/mp4")
                 return
+            if len(parts) == 4 and parts[3] == "export":
+                if method == "POST":
+                    self._json(wb.run_export(parts[2]), 202)
+                    return
+                if method == "GET":
+                    if query.get("download") == "1":
+                        export_path = wb.run_export_path(parts[2])
+                        self._file_response(
+                            export_path,
+                            "video/mp4",
+                            download=True,
+                            export_name=f"{parts[2]}-720p.mp4",
+                        )
+                    else:
+                        self._json(wb.run_export_status(parts[2]))
+                    return
             if method == "GET" and len(parts) == 4 and parts[3] == "results":
                 self._json(wb.tasks.result(parts[2]))
                 return
@@ -1321,6 +1350,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         *,
         cache: bool = False,
         download: bool = False,
+        export_name: str | None = None,
     ) -> None:
         """Serve byte ranges so browser video/audio seeking works on large files."""
         size = path.stat().st_size
@@ -1353,9 +1383,19 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if cache:
             self.send_header("Cache-Control", "private, max-age=3600")
         if download:
-            self.send_header(
-                "Content-Disposition", f'attachment; filename="download{path.suffix}"'
-            )
+            filename = export_name or f"download{path.suffix}"
+            if export_name is not None:
+                from urllib.parse import quote
+
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="{export_name}"; '
+                    f"filename*=UTF-8''{quote(export_name)}",
+                )
+            else:
+                self.send_header(
+                    "Content-Disposition", f'attachment; filename="{filename}"'
+                )
         self.end_headers()
         with path.open("rb") as stream:
             stream.seek(start)

@@ -1653,3 +1653,201 @@ def test_observation_removal_has_guarded_undo_without_overwriting_new_edits(
     assert wb.asset_detail(asset.id)["notes"][0] == "newer manual edit"
     with pytest.raises(ValueError, match="changed after removal"):
         wb.restore_observation(asset.id)
+
+
+def _wait_export(wb: MediaWorkbench, run_id: str) -> dict:
+    import time
+
+    end = time.monotonic() + 30
+    while time.monotonic() < end:
+        status = wb.run_export_status(run_id)
+        if status["status"] in {"ready", "failed", "unavailable", "cancelled"}:
+            return status
+        time.sleep(0.05)
+    raise AssertionError(f"Export did not settle: {wb.run_export_status(run_id)}")
+
+
+@pytest.mark.parametrize("orientation", ["landscape", "portrait"])
+def test_local_720p_export_keeps_original_and_has_bounded_dimensions(
+    tmp_path: Path, orientation: str
+) -> None:
+    import json
+    import subprocess
+    import threading
+    import time
+    import urllib.request
+
+    from directorx.workbench.api import create_server
+
+    size = "360x640" if orientation == "portrait" else "960x540"
+    original = tmp_path / "original.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size={size}:rate=10:duration=1.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(original),
+        ],
+        check=True,
+    )
+    before = original.read_bytes()
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    run_dir = tmp_path / "run-artifacts" / "run-export"
+    run_dir.mkdir(parents=True)
+    (run_dir / "final.mp4").write_bytes(before)
+    (run_dir / "review.json").write_text(
+        '{"passed": true, "summary": "Ready"}', encoding="utf-8"
+    )
+    wb.tasks._write(
+        {
+            "id": "run-export",
+            "run_id": "run-export",
+            "artifacts_dir": str(run_dir.parent),
+            "status": "completed",
+            "final_video": str(run_dir / "final.mp4"),
+            "created_at": "now",
+            "updated_at": "now",
+        }
+    )
+    start = time.monotonic()
+    job = wb.run_export("run-export")
+    assert job["status"] in {"queued", "running", "ready", "failed"}
+    status = _wait_export(wb, "run-export")
+    assert status["status"] == "ready", status
+    assert time.monotonic() - start < 30
+    export = wb.run_export_path("run-export")
+    assert export.is_file() and export != run_dir / "final.mp4"
+    assert original.read_bytes() == before == (run_dir / "final.mp4").read_bytes()
+    assert status["size_bytes"] == export.stat().st_size > 0
+    probe = json.loads(
+        subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(export)]
+        )
+    )
+    video = next(
+        stream for stream in probe["streams"] if stream["codec_type"] == "video"
+    )
+    assert max(video["width"], video["height"]) <= 1280
+    assert min(video["width"], video["height"]) <= 720
+    if orientation == "portrait":
+        assert video["height"] > video["width"]
+    else:
+        assert video["width"] > video["height"]
+    # Small originals are not upscaled; the output aspect stays unchanged.
+    expected_w, expected_h = (960, 540) if orientation == "landscape" else (360, 640)
+    assert (video["width"], video["height"]) == (expected_w, expected_h)
+    assert any(stream["codec_type"] == "audio" for stream in probe["streams"])
+    assert wb.run_export("run-export")["status"] == "ready"
+    assert wb.run_export_path("run-export") == export
+    # Only completed work with a final video may be exported. Nothing is created
+    # during status checks and no export can point outside the service root.
+    wb.tasks._write(
+        {
+            "id": "run-incomplete",
+            "run_id": "run-incomplete",
+            "artifacts_dir": str(run_dir.parent),
+            "status": "failed",
+        }
+    )
+    assert wb.run_export_status("run-incomplete")["status"] == "unavailable"
+    with pytest.raises(ValueError, match="completed run"):
+        wb.run_export("run-incomplete")
+    server = create_server(wb, port=0, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}/api/runs/run-export/export?download=1"
+        with urllib.request.urlopen(base) as response:
+            assert response.headers["Content-Type"].startswith("video/mp4")
+            assert "attachment" in response.headers["Content-Disposition"]
+            assert "720p" in response.headers["Content-Disposition"]
+            assert response.read() == export.read_bytes()
+    finally:
+        server.shutdown()
+        wb.close()
+
+
+def test_review_export_downscales_1080p_sources_to_720p_and_rejects_stale_review(
+    tmp_path: Path,
+) -> None:
+    import json
+    import subprocess
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    source = tmp_path / "hd.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=10:duration=0.5",
+            "-pix_fmt",
+            "yuv420p",
+            str(source),
+        ],
+        check=True,
+    )
+    root = tmp_path / "artifacts"
+    run_dir = root / "hd-run"
+    run_dir.mkdir(parents=True)
+    original = run_dir / "final.mp4"
+    original.write_bytes(source.read_bytes())
+    (run_dir / "review.json").write_text(
+        '{"passed": true, "summary": "approved"}', encoding="utf-8"
+    )
+    wb.tasks._write(
+        {
+            "id": "hd-run",
+            "run_id": "hd-run",
+            "artifacts_dir": str(root),
+            "status": "completed",
+            "final_video": str(original),
+        }
+    )
+    wb.run_export("hd-run")
+    status = _wait_export(wb, "hd-run")
+    assert status["status"] == "ready", status
+    out = wb.run_export_path("hd-run")
+    data = json.loads(
+        subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "json",
+                str(out),
+            ]
+        )
+    )
+    stream = data["streams"][0]
+    assert (stream["width"], stream["height"]) == (1280, 720)
+    assert original.read_bytes() == source.read_bytes()
+    assert status["download_url"].endswith("/export?download=1")
+    # Deleting the approval means the original run is no longer exportable.
+    (run_dir / "review.json").unlink()
+    assert wb.run_export_status("hd-run")["status"] == "unavailable"
+    with pytest.raises(ValueError, match="completed run"):
+        wb.run_export_path("hd-run")
