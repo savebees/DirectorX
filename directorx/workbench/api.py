@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import subprocess
@@ -915,6 +916,21 @@ class MediaWorkbench:
             project_id, config_path=Path(config_path) if config_path else None
         )
 
+    def check_model_connections(self, project_id: str) -> dict[str, Any]:
+        """User-triggered minimal connection tests for this project's config."""
+        from directorx.config import AppConfig
+        from directorx.services.connectivity import check_connections
+
+        self.tasks._validated_project(project_id)
+        config_file = Path.cwd() / "config.toml"
+        if not config_file.is_file():
+            raise ValueError(f"No config.toml found at {config_file}")
+        try:
+            config = AppConfig.load(config_file)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Could not load configuration: {exc}") from exc
+        return asyncio.run(check_connections(config))
+
     def preflight_project(
         self, project_id: str, *, config_path: str | None = None
     ) -> dict[str, Any]:
@@ -1156,6 +1172,14 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
+            return
+        if (
+            len(parts) == 4
+            and parts[:2] == ["api", "projects"]
+            and parts[3] == "model-check"
+            and method == "POST"
+        ):
+            self._json(wb.check_model_connections(parts[2]))
             return
         if path == "/api/archive/preview" and method == "POST":
             self._json(wb.preview_archive(self._body(25_000_000)))

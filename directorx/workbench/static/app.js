@@ -377,9 +377,18 @@ function renderPreflight(data) {
 }
 function openProjectPrompt() {
   const p=state.activeProject;if(!p)return;
-  showModal(`<div class="modal-head"><div><h2 id="modalTitle">Preflight &amp; start a run</h2><p class="modal-sub">Review local readiness for “${esc(p.name)}”. The checks do not call model providers or change source media.</p></div><button class="icon-button" data-action="close-modal" aria-label="Close dialog">${icon('close')}</button></div><div id="preflightResults" class="preflight-results" aria-live="polite"><div class="loading">Checking media, subtitles, configuration, music and output…</div></div><div id="runLaunchError" class="form-error" hidden></div><div class="run-status" id="runPanel"></div><div class="modal-actions"><button class="button secondary" data-action="close-modal">Cancel</button><button class="button secondary" data-action="prepare-run">${icon('edit')} Save brief file</button><button class="button primary" data-action="run-preflight">${icon('refresh')} Check again</button><button class="button primary" data-action="launch-project-start" disabled>${icon('play')} Start director run</button></div>`);
+  showModal(`<div class="modal-head"><div><h2 id="modalTitle">Preflight &amp; start a run</h2><p class="modal-sub">Review local readiness for “${esc(p.name)}”. The checks do not call model providers or change source media.</p></div><button class="icon-button" data-action="close-modal" aria-label="Close dialog">${icon('close')}</button></div><div id="preflightResults" class="preflight-results" aria-live="polite"><div class="loading">Checking media, subtitles, configuration, music and output…</div></div><div id="preflightModelTest"><button class="button secondary small" type="button" data-action="test-models">Test model connections</button><p class="small-note">Optional. Sends one minimal text request and one text+synthetic-pixel request, with no source media; small tokens may count against your quota.</p></div><div id="modelTestResults" aria-live="polite"></div><div id="runLaunchError" class="form-error" hidden></div><div class="run-status" id="runPanel"></div><div class="modal-actions"><button class="button secondary" data-action="close-modal">Cancel</button><button class="button secondary" data-action="prepare-run">${icon('edit')} Save brief file</button><button class="button primary" data-action="run-preflight">${icon('refresh')} Check again</button><button class="button primary" data-action="launch-project-start" disabled>${icon('play')} Start director run</button></div>`);
   runPreflight();
   api('/api/runs?project_id='+encodeURIComponent(p.id)).then(data=>{if(!$('#modalBackdrop'))return;const latest=data.runs[0];if(latest&&['starting','running','completed','failed','cancelled'].includes(latest.status)){state.activeRun=latest;renderRunPanel();}}).catch(()=>{});
+}
+async function testModelConnections() {
+  const p=state.activeProject;if(!p)return;
+  const button=$('[data-action=test-models]'),host=$('#modelTestResults');if(button)button.disabled=true;
+  if(host)host.innerHTML='<div class="loading">Testing model connections…</div>';
+  try{const data=await api(`/api/projects/${encodeURIComponent(p.id)}/model-check`,{method:'POST',body:{}});if(!$('#modelTestResults'))return;
+    $('#modelTestResults').innerHTML=`<ul class="preflight-list">${data.results.map(item=>`<li class="preflight-item ${item.status==='reachable'?'pass':item.status==='failed'?'blocker':'info'}"><span class="preflight-badge">${item.status==='reachable'?'PASS':item.status==='failed'?'FAILED':'NOT RUN'}</span><div><strong>${esc(item.provider)} · ${esc(item.model||'')}</strong><p>${item.reason?esc(item.reason):esc(item.note||'')}${item.elapsed_s!=null?' · '+item.elapsed_s+'s':''}</p></div></li>`).join('')}</ul><p class="small-note">${esc(data.note)}</p>`;
+  }catch(err){if($('#modelTestResults'))$('#modelTestResults').innerHTML=`<div class="form-error">${esc(err.message)}</div>`;}
+  finally{if(button)button.disabled=false;}
 }
 async function runPreflight() {
   const p=state.activeProject;if(!p)return;
@@ -509,7 +518,7 @@ async function actionRequest(target) {
     else if(action==='clear-selection'){state.selected.clear();rememberReview();refreshCurrent(true);}
     else if(action==='save-selection')await saveSelection();
     else if(action==='selection-to-project')openProjectPicker('selection');
-    else if(action==='project-prompt')openProjectPrompt(); else if(action==='run-preflight')runPreflight(); else if(action==='edit-project')openEditProject();
+    else if(action==='project-prompt')openProjectPrompt(); else if(action==='run-preflight')runPreflight(); else if(action==='test-models')await testModelConnections(); else if(action==='edit-project')openEditProject();
     else if(action==='open-archive')openArchive(); else if(action==='choose-archive')$('#archiveFile')?.click();
     else if(action==='apply-archive'){await window.__applyArchive?.();}
     else if(action==='preview-archive-again')await previewArchiveAgain();

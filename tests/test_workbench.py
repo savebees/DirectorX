@@ -1851,3 +1851,160 @@ def test_review_export_downscales_1080p_sources_to_720p_and_rejects_stale_review
     assert wb.run_export_status("hd-run")["status"] == "unavailable"
     with pytest.raises(ValueError, match="completed run"):
         wb.run_export_path("hd-run")
+
+
+def test_connectivity_check_uses_minimal_requests_and_safe_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from directorx.services import connectivity
+
+    wb, project, config, video, music, output = _preflight_fixture(tmp_path)
+    config_content = config.read_text(encoding="utf-8")
+    # Accept the test's config explicitly in the same way the workbench does
+    # for its default runtime; avoid changing a real user's config during CI.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.toml").write_text(config_content, encoding="utf-8")
+    calls = []
+
+    class FakeCompletions:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))]
+            )
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            assert kwargs["max_retries"] == 0
+            assert kwargs["timeout"] == 15.0
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr("openai.AsyncOpenAI", FakeClient)
+    monkeypatch.setenv("LLM_API_KEY", "llm-secret-value-never-display")
+    monkeypatch.setenv("VLM_API_KEY", "vlm-secret-value-never-display")
+    config_obj = connectivity.AppConfig.load(config)
+    assert (
+        config_obj.llm.api_key_env == "LLM_API_KEY"
+        and config_obj.vlm.api_key_env == "VLM_API_KEY"
+    )
+    report = wb.check_model_connections(project["id"])
+    assert report["call_count"] == 2 and report["attempted"] == 2
+    assert [item["status"] for item in report["results"]] == ["reachable", "reachable"]
+    assert [call["max_tokens"] for call in calls] == [1, 1]
+    assert len(calls[0]["messages"][0]["content"]) == len("Reply OK.")
+    assert any(
+        part["type"] == "image_url" for part in calls[1]["messages"][0]["content"]
+    )
+    assert "no user media was sent" in report["results"][1]["note"].lower()
+    assert "llm-secret-value-never-display" not in json.dumps(report)
+    assert "vlm-secret-value-never-display" not in json.dumps(report)
+    assert wb.tasks.list(project_id=project["id"]) == []
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("VLM_API_KEY", raising=False)
+    skipped = wb.check_model_connections(project["id"])
+    assert skipped["call_count"] == 0 and all(
+        item["status"] == "not_run" for item in skipped["results"]
+    )
+    assert len(calls) == 2
+
+
+def test_connectivity_errors_are_actionable_and_do_not_echo_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from directorx.config import AppConfig
+    from directorx.services.connectivity import check_connections
+
+    settings = AppConfig.load(Path.cwd() / "config.toml")
+    monkeypatch.setenv(settings.llm.api_key_env, "secret-api-key")
+    monkeypatch.setenv(settings.vlm.api_key_env, "secret-api-key")
+
+    class ProviderError(Exception):
+        status_code = 429
+
+    class Failing:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=self)
+
+        async def close(self):
+            pass
+
+        async def create(self, **kwargs):
+            raise ProviderError("secret-api-key is restricted")
+
+    class Slow:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=self)
+
+        async def close(self):
+            pass
+
+        async def create(self, **kwargs):
+            await asyncio.sleep(3)
+
+    monkeypatch.setattr("openai.AsyncOpenAI", Slow)
+    report = asyncio.run(check_connections(settings, timeout_s=1.0))
+    assert all(
+        item["status"] == "failed" and item["kind"] == "timeout"
+        for item in report["results"]
+    )
+
+
+def test_model_check_http_is_explicit_origin_protected_and_skips_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from directorx.workbench.api import create_server
+
+    wb, project, config, video, music, output = _preflight_fixture(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.toml").write_text(
+        config.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("VLM_API_KEY", raising=False)
+    server = create_server(wb, port=0, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/projects/{project['id']}/model-check"
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{server.server_port}/api/projects/{project['id']}/preflight?config_path={config}"
+        ) as response:
+            assert json.loads(response.read())["live"] is False
+        request = urllib.request.Request(
+            url,
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "https://attacker.invalid",
+            },
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request)
+        assert caught.value.code == 403
+        request = urllib.request.Request(
+            url, data=b"{}", headers={"Content-Type": "application/json"}, method="POST"
+        )
+        with urllib.request.urlopen(request) as response:
+            report = json.loads(response.read())
+        assert report["call_count"] == 0 and all(
+            item["status"] == "not_run" for item in report["results"]
+        )
+        assert wb.tasks.list(project_id=project["id"]) == []
+    finally:
+        server.shutdown()
+        wb.close()
