@@ -617,3 +617,36 @@ def test_mixed_visual_narration_and_timing_issues_run_one_combined_revision(
         encoding="utf-8"
     )
     assert (artifacts / "final.mp4").read_bytes() == b"render-2"
+
+
+def test_unchanged_narration_stage_reuses_tts_audio_and_reports_actual_calls(
+    tmp_path: Path,
+) -> None:
+    from directorx.agents.narration import NarrationAgent
+    from directorx.coordination import TaskContext
+    from directorx.services.reuse_cache import SegmentCache
+    from tests.test_narration import FakeTTS
+
+    tts = FakeTTS()
+    agent = NarrationAgent(tts, min_voice_coverage=0.0, auto_voice=False)
+    cache = SegmentCache(tmp_path / "segments")
+    agent.segment_cache = cache
+    runtime = CoordinationRuntime(tmp_path / "coordination")
+    storyboard = tmp_path / "storyboard.json"
+    storyboard.write_text(_storyboard().model_dump_json(), encoding="utf-8")
+    for attempt in ("first", "second"):
+        task = TaskContext(
+            task_id=f"narration-{attempt}",
+            assignee=AgentRole.NARRATION,
+            objective="Narrate unchanged storyboard",
+            input_artifacts=[ArtifactRef(name="storyboard", path=storyboard)],
+            expected_output="narration",
+            acceptance_criteria=["covered"],
+        )
+        runtime.delegate(AgentRole.DIRECTOR, task)
+        result = asyncio.run(agent.run_task(task, runtime, tmp_path / attempt))
+        assert result.status == "completed"
+    assert len(tts.calls) == 2
+    assert cache.hits == 2 and sorted(cache.reused_beats) == ["beat-1", "beat-2"]
+    assert (tmp_path / "first/narration/narration.json").is_file()
+    assert (tmp_path / "second/narration/beat-1.wav").read_bytes() == b"fake wav"

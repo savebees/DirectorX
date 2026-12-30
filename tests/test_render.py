@@ -476,3 +476,69 @@ def test_subtitle_style_is_orientation_aware_and_configurable(tmp_path: Path) ->
 def test_subtitle_style_rejects_invalid_values(kwargs: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         FFmpegRenderer(**kwargs)
+
+
+def test_render_cache_reuses_exact_output_and_invalidates_changed_inputs(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from directorx.services.reuse_cache import RenderCache
+
+    task, source, music, segments, clips = _inputs(tmp_path)
+    runtime = CoordinationRuntime(tmp_path / "coordination")
+    runtime.delegate(AgentRole.DIRECTOR, task)
+
+    class CountingEngine(FakeRenderEngine):
+        def __init__(self):
+            self.calls = 0
+
+        async def render(self, plan):
+            self.calls += 1
+            return await super().render(plan)
+
+    def another_task(tag):
+        next_task = task.model_copy(update={"task_id": f"render-{tag}"})
+        runtime.delegate(AgentRole.DIRECTOR, next_task)
+        return next_task
+
+    engine = CountingEngine()
+    cache = RenderCache(tmp_path / "cache")
+    agent = RenderAgent(engine)
+    agent.render_cache = cache
+    first = asyncio.run(agent.run_task(task, runtime, tmp_path / "out1"))
+    assert first.status == "completed" and engine.calls == 1
+    second = asyncio.run(
+        agent.run_task(another_task("second"), runtime, tmp_path / "out2")
+    )
+    assert second.status == "completed" and engine.calls == 1
+    assert (tmp_path / "out2/final.mp4").read_bytes() == (
+        tmp_path / "out1/final.mp4"
+    ).read_bytes()
+    assert (tmp_path / "out2/subtitles.srt").read_text() == (
+        tmp_path / "out1/subtitles.srt"
+    ).read_text()
+    assert cache.hits == 1
+    # Changing an input's bytes invalidates the exact-render key even when the
+    # filename and timestamp remain unchanged.
+    original = segments[0].audio_path.read_bytes()
+    segments[0].audio_path.write_bytes(original + b"changed")
+    third = asyncio.run(
+        agent.run_task(another_task("third"), runtime, tmp_path / "out3")
+    )
+    assert third.status == "completed" and engine.calls == 2 and cache.hits == 1
+    # Tampering with a cached artifact is detected and re-rendered, not served.
+    cache_key = json.loads((tmp_path / "out3/render-cache.json").read_text())["key"]
+    cached_mp4 = tmp_path / "cache" / f"{cache_key}.mp4"
+    good = cached_mp4.read_bytes()
+    cached_mp4.write_bytes(b"corrupt")
+    fourth = asyncio.run(
+        agent.run_task(another_task("fourth"), runtime, tmp_path / "out4")
+    )
+    assert fourth.status == "completed" and engine.calls == 3
+    assert (tmp_path / "out4/final.mp4").read_bytes() == good
+    # Rendering settings are part of the key.
+    other_style = RenderAgent(engine, subtitle_font_size=34)
+    other_style.render_cache = cache
+    asyncio.run(other_style.run_task(another_task("fifth"), runtime, tmp_path / "out5"))
+    assert engine.calls == 4

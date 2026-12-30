@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import re
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from directorx.coordination import (
     AgentRole,
@@ -21,6 +23,7 @@ from directorx.core.models import (
     NarrationManifest,
     NarrationSegment,
     Storyboard,
+    SubtitleWordTiming,
     VoiceProfile,
 )
 from directorx.core.ports import TextToSpeech
@@ -85,6 +88,9 @@ class NarrationAgent:
         self.max_voice_coverage = max_voice_coverage
         self.breathing_room_s = breathing_room_s
         self.auto_voice = auto_voice
+        # Optional content-addressed reuse owned by the caller. Kept in a
+        # project-local cache directory, not a global cross-project store.
+        self.segment_cache: Any = None
 
     async def run(
         self, storyboard: Storyboard, audio_dir: Path
@@ -111,6 +117,15 @@ class NarrationAgent:
             if not callable(configure):
                 raise TypeError("TTS exposes voice profiles but cannot configure one")
             tts = configure(delivery)
+        voice = (
+            delivery.model_dump(mode="json")
+            if delivery is not None
+            else {
+                "voice": getattr(tts, "voice", None),
+                "language": getattr(tts, "language", None),
+                "rate": getattr(tts, "rate", None),
+            }
+        )
 
         voiced_beats = [beat for beat in storyboard.beats if beat.narration.strip()]
         if not voiced_beats:
@@ -118,16 +133,46 @@ class NarrationAgent:
 
         async def synthesize(beat) -> NarrationSegment:
             path = audio_dir / self._audio_filename(beat.id)
+            cache = self.segment_cache
+            key = cache.key(beat.narration, voice) if cache is not None else None
             async with semaphore:
-                duration = await tts.synthesize(beat.narration, path)
+                hit = cache.get(key) if cache is not None and key is not None else None
+                if hit is not None:
+                    cached_audio, cached_meta = hit
+                    shutil.copyfile(cached_audio, path)
+                    cache.reused_beats.append(beat.id)
+                    duration = cached_meta["duration_s"]
+                    word_timings = [
+                        SubtitleWordTiming.model_validate(item)
+                        for item in cached_meta.get("word_timings", [])
+                    ]
+                else:
+                    duration = await tts.synthesize(beat.narration, path)
+                    take_timings = getattr(tts, "take_word_timings", None)
+                    word_timings = (
+                        list(take_timings()) if callable(take_timings) else []
+                    )
+                    if (
+                        cache is not None
+                        and key is not None
+                        and math.isfinite(duration)
+                        and duration > 0
+                        and path.is_file()
+                        and path.stat().st_size
+                    ):
+                        cache.put(
+                            key,
+                            path,
+                            word_timings=[
+                                item.model_dump(mode="json") for item in word_timings
+                            ],
+                            voice=voice,
+                            duration=duration,
+                        )
             if not math.isfinite(duration) or duration <= 0:
                 raise ValueError(f"TTS returned an invalid duration for {beat.id}")
             if not path.is_file() or path.stat().st_size == 0:
                 raise ValueError(f"TTS did not write usable audio for {beat.id}")
-            word_timings = []
-            take_timings = getattr(tts, "take_word_timings", None)
-            if callable(take_timings):
-                word_timings = list(take_timings())
             return NarrationSegment(
                 beat_id=beat.id,
                 text=beat.narration,
@@ -212,6 +257,16 @@ class NarrationAgent:
                     f"{self.max_voice_coverage:.1%}"
                 )
             self._write_manifest(manifest, staging_dir / "narration.json")
+            if self.segment_cache is not None:
+                cache_report = {
+                    "hits": self.segment_cache.hits,
+                    "reused_beats": sorted(set(self.segment_cache.reused_beats)),
+                    "total_beats": len(manifest.segments),
+                    "key": "text + configured voice + per-project audio checksum",
+                }
+                (staging_dir / "narration-cache.json").write_text(
+                    json.dumps(cache_report, indent=2) + "\n", encoding="utf-8"
+                )
             os.replace(staging_dir, destination)
             staging_dir = None
             manifest_path = destination / "narration.json"

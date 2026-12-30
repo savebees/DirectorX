@@ -29,7 +29,7 @@ This guide expands the feature overview in the [English README](../README.md). S
 - Issues route to visual grounding, narration, or timeline editing as appropriate.
 - **Mixed issues** — visual, narration, and timing findings share one revision round. Repairs run grounding → narration → editor before the next render and review.
 - **Project sources** — the workbench starts the CLI with `--allowed-source` for every video in the project bin. This restricts grounding candidates to those sources; ordinary CLI runs without the flag retain the existing all-supplied-sources behavior.
-- `--max-revisions` limits rounds (default 1; 0 disables). `revision.json` records targets, issues, and affected beats.
+- `--max-revisions` limits rounds (default 1; 0 disables). `revision.json` records targets, issues, and affected beats. Per-run, project-local caches under `reuse/` reuse a beat's raw TTS audio only when its text and active voice configuration match and the cached audio passes checksum verification. An unchanged full render plan may reuse a checksum-verified video and subtitle pair, including after a failed render retry; a changed source clip, audio byte, subtitle, style or encoding setting misses the cache. `narration-cache.json` and `render-cache.json` report actual reuse; they do not make a failed render/review pass.
 
 ## Output files
 

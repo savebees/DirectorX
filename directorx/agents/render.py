@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import math
 import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from directorx.coordination import (
     AgentRole,
@@ -23,6 +25,7 @@ from directorx.core.models import (
 )
 from directorx.core.ports import RenderEngine
 from directorx.rendering.subtitles import build_subtitle_cues
+from directorx.services.reuse_cache import file_digest
 
 
 class RenderAgent:
@@ -56,6 +59,51 @@ class RenderAgent:
         self.subtitle_shadow = subtitle_shadow
         self.subtitle_color = subtitle_color
         self.subtitle_alignment = subtitle_alignment
+        self.render_cache: Any = None
+
+    def _cache_key(self, plan: RenderPlan) -> str:
+        assert self.render_cache is not None
+        subtitle = None
+        if plan.subtitle_path is not None:
+            subtitle = {"sha256": file_digest(plan.subtitle_path)}
+        media = []
+        for path in [
+            plan.source_video,
+            *(clip.source_video for clip in plan.clips if clip.source_video),
+            *[item.audio_path for item in plan.narration],
+            plan.sound.track.path,
+        ]:
+            resolved = path.resolve()
+            media.append(
+                {
+                    "path": str(resolved),
+                    "sha256": file_digest(resolved),
+                    "bytes": resolved.stat().st_size,
+                }
+            )
+        payload = {
+            "version": 1,
+            "width": self.width,
+            "height": self.height,
+            "codec": "libx264",
+            "preset": "veryfast",
+            "crf": "21",
+            "audio_codec": "aac",
+            "audio_bitrate": "192k",
+            "movflags": "faststart",
+            "subtitle_font_size": self.subtitle_font_size,
+            "subtitle_margin_v": self.subtitle_margin_v,
+            "subtitle_outline": self.subtitle_outline,
+            "subtitle_shadow": self.subtitle_shadow,
+            "subtitle_color": self.subtitle_color,
+            "subtitle_alignment": self.subtitle_alignment,
+            "subtitle": subtitle,
+            "input_media": media,
+            "plan": plan.model_dump(
+                mode="json", exclude={"output_path", "subtitle_path"}
+            ),
+        }
+        return self.render_cache.key(payload)
 
     async def run(self, plan: RenderPlan) -> Path:
         plan = RenderPlan.model_validate(plan)
@@ -108,13 +156,56 @@ class RenderAgent:
                     "subtitle_alignment": self.subtitle_alignment,
                 }
             )
-            rendered_path = await self.run(plan)
+            cache = self.render_cache
+            key = self._cache_key(plan) if cache is not None else None
+            hit = cache.get(key) if cache is not None and key is not None else None
+            if hit is not None:
+                cached_video, cached_subtitles = hit
+                shutil.copyfile(cached_video, staging_output)
+                if cached_subtitles.is_file() and (
+                    plan.subtitle_path is not None
+                    or cached_subtitles.stat().st_size == 0
+                ):
+                    shutil.copyfile(cached_subtitles, staging_subtitles)
+                else:
+                    raise ValueError(
+                        "Cached render subtitle state does not match the plan"
+                    )
+                rendered_path = staging_output
+            else:
+                rendered_path = await self.run(plan)
+                if (
+                    cache is not None
+                    and key is not None
+                    and rendered_path == staging_output
+                    and rendered_path.is_file()
+                    and rendered_path.stat().st_size
+                ):
+                    cache.put(
+                        key,
+                        rendered_path,
+                        staging_subtitles if staging_subtitles.is_file() else None,
+                    )
             if rendered_path != staging_output:
                 raise ValueError("Render engine returned an unexpected output path")
             if not rendered_path.is_file() or rendered_path.stat().st_size == 0:
                 raise ValueError("Render engine did not produce a usable video")
             os.replace(rendered_path, output_path)
             os.replace(staging_subtitles, subtitle_path)
+            if cache is not None:
+                (destination / "render-cache.json").write_text(
+                    json.dumps(
+                        {
+                            "reused": hit is not None,
+                            "key": key,
+                            "hits": cache.hits,
+                            "misses": cache.misses,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
             shutil.rmtree(staging_dir, ignore_errors=True)
             staging_dir = None
         except Exception as exc:
@@ -134,7 +225,8 @@ class RenderAgent:
             agent=self.role,
             status="completed",
             summary=(
-                f"Rendered {len(plan.clips)} clips into {output_path.name} "
+                ("Reused verified render" if hit is not None else "Rendered")
+                + f" {len(plan.clips)} clips into {output_path.name} "
                 f"({plan.duration_s:.1f}s)."
             ),
             output_artifacts=[

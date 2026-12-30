@@ -416,3 +416,79 @@ def test_word_timings_scale_with_tempo_fitting(tmp_path: Path) -> None:
     factor = 1.9 / 2.4
     assert fitted[0].word_timings[0].start_s == pytest.approx(0.2 * factor)
     assert fitted[0].word_timings[-1].end_s == pytest.approx(1.6 * factor)
+
+
+def test_segment_cache_reuses_unchanged_narration_and_invalidates_changed_beats(
+    tmp_path: Path,
+) -> None:
+    from directorx.services.reuse_cache import SegmentCache
+
+    board = Storyboard(
+        title="Cache test",
+        logline="Two passages",
+        narrative_angle="Calm",
+        target_duration_s=2,
+        beats=[
+            StoryBeat(
+                id="beat-1",
+                purpose="Advance",
+                story_content="Content",
+                narration="Passage one.",
+                visual_intent="Image",
+                mood="calm",
+                target_duration_s=1,
+                source_sequence_ids=["seq"],
+                evidence_scene_ids=["scene"],
+            ),
+            StoryBeat(
+                id="beat-2",
+                purpose="Advance",
+                story_content="Content",
+                narration="Passage two.",
+                visual_intent="Image",
+                mood="calm",
+                target_duration_s=1,
+                source_sequence_ids=["seq"],
+                evidence_scene_ids=["scene"],
+            ),
+        ],
+    )
+    tts = FakeTTS()
+    cache = SegmentCache(tmp_path / "cache")
+    agent = NarrationAgent(
+        tts, min_voice_coverage=0.0, max_voice_coverage=10, auto_voice=False
+    )
+    agent.segment_cache = cache
+    first = asyncio.run(agent.run(board, tmp_path / "first"))
+    assert len(tts.calls) == 2 and len(first) == 2 and len(cache.reused_beats) == 0
+    second = asyncio.run(agent.run(board, tmp_path / "second"))
+    assert (
+        len(tts.calls) == 2
+        and len(second) == 2
+        and cache.reused_beats == ["beat-1", "beat-2"]
+    )
+    assert [(s.text, s.duration_s) for s in second] == [
+        (s.text, s.duration_s) for s in first
+    ]
+    revised = board.model_copy(
+        update={
+            "beats": [
+                board.beats[0],
+                board.beats[1].model_copy(update={"narration": "Passage two changed."}),
+            ]
+        }
+    )
+    asyncio.run(agent.run(revised, tmp_path / "third"))
+    assert len(tts.calls) == 3 and tts.calls[-1][0] == "Passage two changed."
+    assert cache.reused_beats[-1] == "beat-1"
+    # A different configured voice must not reuse the old audio merely because
+    # the words are identical.
+    voiced = FakeTTS()
+    voiced.voice = "alternate-voice"
+    alternate = NarrationAgent(voiced, auto_voice=False)
+    alternate.segment_cache = cache
+    asyncio.run(alternate.run(revised, tmp_path / "fourth"))
+    assert len(voiced.calls) == 2 and {call[0] for call in voiced.calls} == {
+        "Passage one.",
+        "Passage two changed.",
+    }

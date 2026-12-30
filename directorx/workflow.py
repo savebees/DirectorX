@@ -24,6 +24,7 @@ from directorx.core.models import (
     ReviewReport,
     Storyboard,
 )
+from directorx.services.reuse_cache import RenderCache, SegmentCache
 
 
 def _merge_dicts(
@@ -100,6 +101,8 @@ class DirectorWorkflow:
         self.artifacts_dir = artifacts_dir
         self.checkpoint_path = checkpoint_path
         self.max_revisions = max_revisions
+        self._segment_cache = SegmentCache(self.artifacts_dir / "reuse" / "segments")
+        self._render_cache = RenderCache(self.artifacts_dir / "reuse" / "renders")
 
     def build_graph(self, checkpointer=None):
         builder = StateGraph(WorkflowState)
@@ -588,6 +591,7 @@ class DirectorWorkflow:
                 ],
                 "A refreshed narration manifest for the revised edit.",
             )
+            self._enable_reuse()
             result = await self.director.run_narration_task(task, revision_path)
             return self._record(state, "narration", result)
         task = self._task(
@@ -598,6 +602,7 @@ class DirectorWorkflow:
             [self._ref(state, "storyboard")],
             "A narration manifest and audio files.",
         )
+        self._enable_reuse()
         result = await self.director.run_narration_task(task, self.artifacts_dir)
         return self._record(state, "narration", result)
 
@@ -758,6 +763,20 @@ class DirectorWorkflow:
         result = await self.director.run_sound_task(task, self.artifacts_dir)
         return self._record(state, "sound", result)
 
+    def _enable_reuse(self) -> list[str]:
+        """Attach project-local caches to the configured specialist agents."""
+        keys = ("narration_agent", "render_agent")
+        used = []
+        for name in keys:
+            agent = getattr(self.director, name, None)
+            if agent is not None:
+                if name == "narration_agent":
+                    agent.segment_cache = self._segment_cache
+                else:
+                    agent.render_cache = self._render_cache
+                used.append(name)
+        return used
+
     async def _render(self, state: WorkflowState) -> WorkflowState:
         if self._stage_completed(state, "render"):
             return {}
@@ -773,6 +792,7 @@ class DirectorWorkflow:
             ],
             "A playable final.mp4 video.",
         )
+        self._enable_reuse()
         result = await self.director.run_render_task(
             task, self._stage_destination(state)
         )
@@ -860,6 +880,12 @@ class DirectorWorkflow:
 
     def _promote_revision(self, revision_dir: Path) -> dict[str, str]:
         promoted: dict[str, str] = {}
+        for filename in ("render-cache.json", "narration/narration-cache.json"):
+            source = revision_dir / filename
+            if source.is_file():
+                target = self.artifacts_dir / filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
         for name, filename in (
             ("grounding-manifest", "grounding.json"),
             ("edit-timeline", "timeline.json"),
