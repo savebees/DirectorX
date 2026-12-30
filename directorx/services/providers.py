@@ -114,7 +114,10 @@ class OpenAICompatibleScreenwriterModel:
         "a video edit. Choose the narrative angle, organize the story into dramatic "
         "beats, and define what each beat needs to communicate. Keep every source "
         "sequence ID grounded in the supplied hierarchy. Design 4 to 7 narrative "
-        "beats. Each beat may cite 1 to 3 consecutive source_sequence_ids so the "
+        "beats when the source boundary and target duration require it; for a "
+        "short excerpt or fewer summaries, use only as many beats as available "
+        "sequences permit. Never reuse a sequence to reach a beat count. Each beat "
+        "may cite 1 to 3 consecutive source_sequence_ids so the "
         "Editor can cut between multiple verified shots. List beats and sequences "
         "in strict source chronology without reusing a sequence, "
         "and never skip an intermediate sequence within a beat (for example, "
@@ -154,6 +157,7 @@ class OpenAICompatibleScreenwriterModel:
         structured_output_mode: StructuredOutputMode = "prompted_json",
         fallback_structured_output_mode: StructuredOutputMode = "json_object",
         narration_language: str = "auto",
+        max_title_duration_s: float = 8.0,
         client: Any | None = None,
     ) -> None:
         if client is None:
@@ -182,6 +186,9 @@ class OpenAICompatibleScreenwriterModel:
         self.structured_output_mode = structured_output_mode
         self.fallback_structured_output_mode = fallback_structured_output_mode
         self.narration_language = narration_language.strip() or "auto"
+        self.max_title_duration_s = max_title_duration_s
+        self.voice_budget_s: list[float] | None = None
+        self.longest_beat_duration_s: float | None = None
         if fallback_model and fallback_base_url and fallback_api_key_env:
             secret = os.environ.get(fallback_api_key_env, "")
             if secret:
@@ -203,6 +210,8 @@ class OpenAICompatibleScreenwriterModel:
         constraints: list[str],
         story_summary: StorySummary,
         target_duration_s: float,
+        *,
+        voice_budget_s: list[float] | None = None,
     ) -> Screenplay:
         sequence_lines = "\n".join(
             f"{item.id}: {item.short_summary}; scenes={','.join(item.scene_ids)}; "
@@ -224,19 +233,41 @@ class OpenAICompatibleScreenwriterModel:
             f"Film summary: {story_summary.short_summary}\n"
             f"Acts:\n{act_lines}\n\n"
             f"Sequences:\n{sequence_lines}"
-            "\n\nUse 4 to 7 narrative beats. Prefer 2 or 3 consecutive source "
+            "\n\nUse 4 to 7 narrative beats when the source boundary and target "
+            "duration require it; for a short excerpt or fewer summaries, use only "
+            "as many beats as available sequences permit. Never reuse a sequence "
+            "to reach a beat count. "
+            "Prefer 2 or 3 consecutive source "
             "sequences in a beat when they provide useful visual variety. Reserve "
-            "only 6 to 8 seconds for the final title reveal. A beat's target duration "
+            f"at most {self.max_title_duration_s:.1f} seconds of total edit time "
+            "for the final beat, including any closing title (prefer the shorter of "
+            "6s and that limit when permitted), and respect "
+            "that limit for narration. A beat's target duration "
             "must not exceed the summed duration_s of its selected sequences."
+            + (
+                "\nFor each beat in order, the available spoken-editing window "
+                "(after margins and title caps) is: "
+                + ", ".join(f"{value:.2f}s" for value in voice_budget_s)
+                + ". Compose narration that can be spoken naturally within each "
+                "window; preserve the story's facts. The full target remains "
+                f"{target_duration_s:.1f}s; the extra time is not permission to "
+                "overrun a beat's window."
+                if voice_budget_s
+                else ""
+            )
         )
+
+        def validator(candidate: Screenplay) -> None:
+            self._prepare_and_validate_screenplay(
+                candidate, story_summary, target_duration_s
+            )
+
         screenplay = await self._complete(
             self.SCREENPLAY_SYSTEM_PROMPT,
             request,
             Screenplay,
             "screenplay",
-            validate=lambda screenplay: self._prepare_and_validate_screenplay(
-                screenplay, story_summary, target_duration_s
-            ),
+            validate=validator,
         )
         screenplay = self._apply_explicit_exclusions(
             screenplay, story_summary, constraints
@@ -249,6 +280,8 @@ class OpenAICompatibleScreenwriterModel:
         constraints: list[str],
         screenplay: Screenplay,
         evidence_by_beat: dict[str, list[ScreenwriterSceneEvidence]],
+        *,
+        voice_budget_s: list[float] | None = None,
     ) -> NarrationDraft:
         screenplay_lines = "\n".join(
             f"{beat.id}: purpose={beat.purpose}; story={beat.story_content}; "
@@ -281,12 +314,31 @@ class OpenAICompatibleScreenwriterModel:
                 "rebalance beat timing around the finished narration while "
                 "preserving the total target duration and source-footage limits."
             )
+            if self.longest_beat_duration_s is not None:
+                minimum = round(self.longest_beat_duration_s * 2.2)
+                maximum = round(self.longest_beat_duration_s * 3.0)
+                preferred = round(self.longest_beat_duration_s * 2.5)
+                length_instruction += (
+                    f" The longest beat in this screenplay lasts "
+                    f"{self.longest_beat_duration_s:.1f}s. Its narration must "
+                    f"still contain {minimum}-{maximum} Chinese Han characters "
+                    f"and aim for about {preferred} to pass duration validation."
+                )
         request = (
             f"Director's creative brief:\n{objective}\n\n"
             f"Task constraints:\n{self._format_constraints(constraints)}\n\n"
             f"Screenplay beats:\n{screenplay_lines}\n\n"
             f"Selected source scene evidence by beat:\n{evidence_lines}\n\n"
-            "Compose one continuous story with explicit sentence-to-sentence "
+            + (
+                "Spoken time available per beat, in order: "
+                + ", ".join(f"{value:.2f}s" for value in voice_budget_s)
+                + ". Fit each narration to its listed window; final-beat narration "
+                "may end before the full title hold. The total target is "
+                f"{screenplay.target_duration_s:.1f}s; do not enlarge a beat window. "
+                if voice_budget_s
+                else ""
+            )
+            + "Compose one continuous story with explicit sentence-to-sentence "
             "continuity, a setup, escalation, turn, and payoff. Return it in order as "
             "one narration entry for every screenplay beat. Leave full_narration "
             "empty because the application derives it from those entries. Keep each "
@@ -1382,6 +1434,9 @@ class EdgeSpeechTTS:
             raise ValueError("pitch_hz must be between -100 and 100")
         if not -100 <= volume_percent <= 100:
             raise ValueError("volume_percent must be between -100 and 100")
+        catalog = self._VOICE_CATALOGS.get(language)
+        if catalog and voice not in {item.voice_id for item in catalog}:
+            voice = catalog[0].voice_id
         self.voice = voice
         self.rate = rate
         self.pitch_hz = pitch_hz
@@ -1392,7 +1447,11 @@ class EdgeSpeechTTS:
         self._last_word_timings: list[SubtitleWordTiming] = []
 
     def voice_profiles(self) -> list[VoiceProfile]:
-        catalog = self._VOICE_CATALOGS.get(self.language)
+        catalog = self._VOICE_CATALOGS.get(
+            {"en": "en-US", "zh": "zh-CN", "zh-hans": "zh-CN"}.get(
+                self.language.casefold(), self.language
+            )
+        )
         if catalog is None:
             raise ValueError(
                 "No automatic Edge voice catalog for "

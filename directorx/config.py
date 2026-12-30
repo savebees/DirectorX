@@ -95,6 +95,18 @@ class TTSConfig(BaseModel):
     voice: str | None = None
     rate: int | None = Field(default=None, gt=0)
 
+    @property
+    def narration_language(self) -> str:
+        """Language tag accepted by the writing prompt, not a locale only."""
+        return self.language
+
+    @property
+    def narration_writing_language(self) -> str:
+        """Region-free language for the writing prompt; voices stay locale-specific."""
+        return {"en-US": "en", "en-GB": "en", "zh-CN": "zh-CN"}.get(
+            self.language, self.language
+        )
+
 
 class GroundingConfig(BaseModel):
     candidate_limit: int = Field(gt=0)
@@ -125,6 +137,7 @@ class ReviewConfig(BaseModel):
     silence_noise_db: float = Field(default=-50.0, le=0)
     silence_min_duration_s: float = Field(default=0.35, gt=0)
     duration_tolerance_s: float = Field(default=0.5, ge=0)
+    diagnostic_retries: int = Field(default=0, ge=0, le=2)
 
 
 class RenderConfig(BaseModel):

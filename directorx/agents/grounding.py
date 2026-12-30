@@ -192,6 +192,9 @@ class GroundingAgent:
         max_coarse_frames: int = 24,
         max_refine_frames: int = 24,
         max_parallel: int = 2,
+        breathing_room_s: float = 0.35,
+        max_freeze_per_clip_s: float = 0.3,
+        max_title_duration_s: float = 8.0,
     ) -> None:
         positive_values = {
             "candidate_limit": candidate_limit,
@@ -206,6 +209,12 @@ class GroundingAgent:
                 raise ValueError(f"{name} must be positive")
         if candidate_padding_s < 0 or refine_margin_s < 0:
             raise ValueError("Grounding margins must be non-negative")
+        if (
+            breathing_room_s < 0
+            or max_freeze_per_clip_s < 0
+            or max_title_duration_s <= 0
+        ):
+            raise ValueError("Grounding edit allowances must be positive")
         self.model = model
         self.retriever = retriever
         self.frame_extractor = frame_extractor
@@ -218,6 +227,9 @@ class GroundingAgent:
         self.max_coarse_frames = max_coarse_frames
         self.max_refine_frames = max_refine_frames
         self.max_parallel = max_parallel
+        self.breathing_room_s = breathing_room_s
+        self.max_freeze_per_clip_s = max_freeze_per_clip_s
+        self.max_title_duration_s = max_title_duration_s
 
     async def run(
         self,
@@ -350,6 +362,33 @@ class GroundingAgent:
         start_s = max(verified_candidate.start_s, end_s - duration_s)
         return TimeRange(start_s=start_s, end_s=end_s)
 
+    @staticmethod
+    def _explain_editor_refusal(
+        storyboard: Storyboard,
+        clips: list[GroundedClip],
+        *,
+        breathing_room_s: float,
+        max_freeze_per_clip_s: float,
+        max_title_duration_s: float,
+    ) -> None:
+        """Warn only when footage also leaves less than the minimum spoken window."""
+        if len(clips) != len(storyboard.beats):
+            return
+        for index, (beat, clip) in enumerate(zip(storyboard.beats, clips, strict=True)):
+            if not beat.narration.strip():
+                continue
+            capacity = clip.source_range.duration_s + max_freeze_per_clip_s
+            if index == len(storyboard.beats) - 1:
+                capacity = min(capacity, max_title_duration_s)
+            audio_window = capacity - breathing_room_s
+            if audio_window < 0.1:
+                raise ValueError(
+                    f"Final beat {beat.id} could only fit {capacity:.2f}s of footage "
+                    f"under the {max_title_duration_s:.2f}s cap; its narration needs "
+                    f"{breathing_room_s + 0.1:.2f}s. Use another verified sequence if "
+                    "supported, or start a new project with a longer final-beat cap."
+                )
+
     async def run_task(
         self,
         task: TaskContext,
@@ -363,6 +402,17 @@ class GroundingAgent:
         staging_dir: Path | None = None
         try:
             index, story_summary, storyboard, narration = self._load_artifacts(task)
+            for position, beat in enumerate(storyboard.beats):
+                if (
+                    position == len(storyboard.beats) - 1
+                    and beat.narration.strip()
+                    and beat.target_duration_s > self.max_title_duration_s + 1e-6
+                ):
+                    raise ValueError(
+                        f"Final beat {beat.id} plans {beat.target_duration_s:.2f}s; "
+                        f"the last-beat title cap is {self.max_title_duration_s:.2f}s. "
+                        "Shorten the final beat or adjust its configured title limit."
+                    )
             shots = self._shot_requests(storyboard, story_summary, index, narration)
             destination = artifacts_dir or self.artifacts_dir
             if destination is None:
@@ -394,6 +444,13 @@ class GroundingAgent:
                         )
                     )
                 last_by_source[source_key] = start
+            self._explain_editor_refusal(
+                storyboard,
+                clips,
+                breathing_room_s=self.breathing_room_s,
+                max_freeze_per_clip_s=self.max_freeze_per_clip_s,
+                max_title_duration_s=self.max_title_duration_s,
+            )
             manifest = GroundingManifest(
                 source_video=index.video_path,
                 clips=clips,

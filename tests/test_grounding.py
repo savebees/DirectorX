@@ -217,6 +217,7 @@ def _task(paths: dict[str, Path], task_id: str = "grounding-001") -> TaskContext
 def _agent(
     model: FixedGroundingModel | None = None,
     extractor: FakeFrameExtractor | None = None,
+    **overrides: float,
 ) -> GroundingAgent:
     return GroundingAgent(
         model or FixedGroundingModel(),
@@ -230,6 +231,7 @@ def _agent(
         max_coarse_frames=24,
         max_refine_frames=24,
         max_parallel=1,
+        **overrides,
     )
 
 
@@ -616,11 +618,13 @@ def test_grounding_prefers_measured_narration_for_source_duration(
             CoordinationRuntime(tmp_path / "coordination"),
             FootageAnalystAgent(UnusedIndexer()),
             artifacts_dir=tmp_path / "artifacts",
-            grounding_agent=_agent(model, FakeFrameExtractor()),
+            grounding_agent=_agent(
+                model, FakeFrameExtractor(), max_title_duration_s=20
+            ),
         ).run_grounding_task(_task(paths))
     )
 
-    assert result.status == "completed"
+    assert result.status == "completed", result.summary
     manifest = GroundingManifest.model_validate_json(
         (tmp_path / "artifacts" / "grounding.json").read_text(encoding="utf-8")
     )

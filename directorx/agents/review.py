@@ -29,6 +29,7 @@ from directorx.core.ports import (
 )
 from directorx.rendering.review_context import build_review_context
 from directorx.services.review import _probe_duration
+from directorx.services.structured_output import StructuredOutputError
 
 
 class ReviewAgent:
@@ -46,6 +47,7 @@ class ReviewAgent:
         min_voice_coverage: float = 0.65,
         max_voice_coverage: float = 0.88,
         max_freeze_per_clip_s: float = 0.3,
+        max_title_duration_s: float = 8.0,
         quality_checker: VideoQualityChecker | None = None,
     ) -> None:
         if max_frames <= 0:
@@ -57,6 +59,7 @@ class ReviewAgent:
         self.min_voice_coverage = min_voice_coverage
         self.max_voice_coverage = max_voice_coverage
         self.max_freeze_per_clip_s = max_freeze_per_clip_s
+        self.max_title_duration_s = max_title_duration_s
         self.quality_checker = quality_checker
 
     async def run(
@@ -96,6 +99,7 @@ class ReviewAgent:
         if task.assignee != self.role:
             raise ValueError("Review can only execute its own tasks")
         staging_dir: Path | None = None
+        report: ReviewReport | None = None
         try:
             video_path = self._load_video(task)
             context = self._load_edit_context(task)
@@ -108,34 +112,80 @@ class ReviewAgent:
             destination = artifacts_dir or self.artifacts_dir
             if destination is None:
                 raise ValueError("Review requires a configured artifacts directory")
-            destination.mkdir(parents=True, exist_ok=True)
-            report_path = destination / "review.json"
-            if report_path.exists():
-                raise FileExistsError(report_path)
-            staging_dir = Path(tempfile.mkdtemp(dir=destination, prefix=".review."))
-            quality_issues: list[ReviewIssue] = []
-            if self.quality_checker is not None:
-                quality_issues = await self.quality_checker.inspect(
-                    video_path, expected_duration_s=expected_duration_s
-                )
-            if quality_issues:
-                report = ReviewReport(
-                    passed=False,
-                    summary=(
-                        "Deterministic video checks found "
-                        f"{len(quality_issues)} issue(s)."
-                    ),
-                    issues=quality_issues,
-                )
-            else:
-                report = await self.run(video_path, staging_dir, context=review_context)
-            temporary = staging_dir / "review.json"
-            temporary.write_text(
-                report.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            attempts = (
+                min(getattr(self.model, "diagnostic_retries", 0), 2) + 1
+                if review_context is not None
+                else 1
             )
-            os.replace(temporary, report_path)
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            staging_dir = None
+            for report_attempt in range(attempts):
+                destination.mkdir(parents=True, exist_ok=True)
+                report_path = destination / "review.json"
+                if report_path.exists():
+                    raise FileExistsError(report_path)
+                staging_dir = Path(tempfile.mkdtemp(dir=destination, prefix=".review."))
+                if report_attempt and review_context is not None:
+                    assert report is not None
+                    feedback = (
+                        "Previous reviewer feedback, not evidence of a visual defect: "
+                        + "; ".join(
+                            f"{issue.description} (beat {issue.beat_id})"
+                            for issue in report.issues
+                        )
+                        + ". Preserve the full spoken story. Do not demand cutting "
+                        "footage below the measured speech duration plus breathing "
+                        "room, or reducing speech to fit below existing footage. "
+                        "A final title hold is not a visible corruption."
+                    )
+                    review_context = review_context.model_copy(
+                        update={"narrative_angle": feedback}
+                    )
+                quality_issues: list[ReviewIssue] = []
+                if self.quality_checker is not None:
+                    quality_issues = await self.quality_checker.inspect(
+                        video_path, expected_duration_s=expected_duration_s
+                    )
+                if quality_issues:
+                    report = ReviewReport(
+                        passed=False,
+                        summary=(
+                            "Deterministic video checks found "
+                            f"{len(quality_issues)} issue(s)."
+                        ),
+                        issues=quality_issues,
+                    )
+                else:
+                    report = await self.run(
+                        video_path, staging_dir, context=review_context
+                    )
+                if (
+                    not report.passed
+                    and context is not None
+                    and getattr(self.model, "diagnostic_retries", 0) > 0
+                    and any(
+                        "minimum" in issue.description.casefold()
+                        and issue.kind in {"narration", "timing"}
+                        for issue in report.issues
+                    )
+                ):
+                    if report_attempt + 1 == attempts:
+                        raise StructuredOutputError(
+                            "Reviewer proposed impossible duration minimums after "
+                            f"{attempts} attempt(s): {report.summary}"
+                        )
+                    if staging_dir:
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+                    staging_dir = None
+                    continue
+                temporary = staging_dir / "review.json"
+                temporary.write_text(
+                    report.model_dump_json(indent=2) + "\n", encoding="utf-8"
+                )
+                os.replace(temporary, report_path)
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                staging_dir = None
+                break
+            if report is None:
+                raise RuntimeError("Narrative review did not produce a report")
         except Exception as exc:
             if staging_dir is not None:
                 shutil.rmtree(staging_dir, ignore_errors=True)

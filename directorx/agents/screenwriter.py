@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from typing import Any, cast
 
 from directorx.coordination import (
     AgentRole,
@@ -48,10 +49,25 @@ class ScreenwriterAgent:
     )
 
     def __init__(
-        self, model: ScreenwriterModel, artifacts_dir: Path | None = None
+        self,
+        model: ScreenwriterModel,
+        artifacts_dir: Path | None = None,
+        *,
+        breathing_room_s: float = 0.35,
+        max_title_duration_s: float = 8.0,
+        min_voice_coverage: float = 0.65,
+        max_voice_coverage: float = 0.88,
     ) -> None:
+        if breathing_room_s < 0 or max_title_duration_s <= 0:
+            raise ValueError("Screenwriter timing margins must be positive")
+        if not 0 <= min_voice_coverage <= max_voice_coverage <= 1:
+            raise ValueError("Screenwriter voice coverage bounds are invalid")
         self.model = model
         self.artifacts_dir = artifacts_dir
+        self.breathing_room_s = breathing_room_s
+        self.max_title_duration_s = max_title_duration_s
+        self.min_voice_coverage = min_voice_coverage
+        self.max_voice_coverage = max_voice_coverage
 
     async def run(
         self,
@@ -63,14 +79,31 @@ class ScreenwriterAgent:
     ) -> Storyboard:
         screenplay = Screenplay.model_validate(
             await self.model.draft_screenplay(
-                objective,
-                constraints,
-                story_summary,
-                target_duration_s,
+                objective, constraints, story_summary, target_duration_s
             )
         )
         self._validate_screenplay(screenplay, story_summary, target_duration_s)
         evidence_by_beat = self._expand_evidence(screenplay, story_summary, index)
+        narration_model: Any = self.model
+        if hasattr(self.model, "voice_budget_s"):
+            model_with_window: Any = cast(Any, self.model)
+            model_with_window.voice_budget_s = [
+                max(0.1, beat.target_duration_s - self.breathing_room_s)
+                if index != len(screenplay.beats) - 1
+                else max(
+                    0.1,
+                    min(
+                        beat.target_duration_s,
+                        self.max_title_duration_s,
+                    )
+                    - self.breathing_room_s,
+                )
+                for index, beat in enumerate(screenplay.beats)
+            ]
+            if hasattr(self.model, "longest_beat_duration_s"):
+                model_with_window.longest_beat_duration_s = max(
+                    beat.target_duration_s for beat in screenplay.beats
+                )
         narration = NarrationDraft.model_validate(
             await self.model.draft_narration(
                 objective,
@@ -79,10 +112,50 @@ class ScreenwriterAgent:
                 evidence_by_beat,
             )
         )
-        screenplay = self._rebalance_for_narration(screenplay, narration, story_summary)
+        screenplay = self._rebalance_for_narration(
+            screenplay,
+            narration,
+            story_summary,
+            self.breathing_room_s,
+            self.max_title_duration_s,
+        )
+        model_titles = getattr(narration_model, "narration_titles", None)
+        if isinstance(model_titles, dict):
+            if set(model_titles) != {beat.id for beat in screenplay.beats}:
+                raise ValueError("Narration titles must cover matching beats")
+            screenplay = screenplay.model_copy(
+                update={
+                    "beats": [
+                        beat.model_copy(update={"purpose": model_titles[beat.id]})
+                        for beat in screenplay.beats
+                    ]
+                }
+            )
         storyboard = self._merge_storyboard(screenplay, narration, evidence_by_beat)
         self._validate_storyboard(storyboard, target_duration_s)
         return storyboard
+
+    def _validate_narration_fit(self, storyboard: Storyboard) -> None:
+        """Detect speech that exceeds a beat by only ignoring breathing room."""
+        for index, beat in enumerate(storyboard.beats):
+            text = self._spoken_narration(beat.narration)
+            if not text:
+                continue
+            budget = beat.target_duration_s - self.breathing_room_s
+            if index == len(storyboard.beats) - 1:
+                budget = min(budget, self.max_title_duration_s - self.breathing_room_s)
+            if budget <= 0:
+                raise ValueError(
+                    f"Beat {beat.id} has no spoken window under the final limits"
+                )
+            limit = int(budget * 5.0)
+            if self._spoken_units(text) > limit:
+                raise ValueError(
+                    f"Beat {beat.id} has {self._spoken_units(text)} spoken units for "
+                    f"a {budget:.2f}s speech window. Shorten narration while keeping "
+                    "its source facts, or reduce the title allocation when the "
+                    "configured title cap permits it."
+                )
 
     async def run_task(
         self,
@@ -251,6 +324,7 @@ class ScreenwriterAgent:
         narration: NarrationDraft,
         story_summary: StorySummary,
         breathing_room_s: float = 0.35,
+        max_title_duration_s: float = 8.0,
     ) -> Screenplay:
         """Fit planning durations to the written story without rewriting its prose."""
         narration_by_id = {beat.beat_id: beat.narration for beat in narration.beats}
@@ -286,8 +360,8 @@ class ScreenwriterAgent:
         ]
         if screenplay.target_duration_s < 30:
             capacities = [float("inf") for _ in screenplay.beats]
-        else:
-            capacities[-1] = min(capacities[-1], 8.0)
+        elif capacities:
+            capacities[-1] = min(capacities[-1], max_title_duration_s)
         values = [
             min(value, capacity)
             for value, capacity in zip(desired, capacities, strict=True)

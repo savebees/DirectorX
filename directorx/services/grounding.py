@@ -191,6 +191,7 @@ class OpenAICompatibleGroundingModel:
         self.max_tokens = max_tokens
         self.request_interval_s = request_interval_s
         self.structured_output_mode = structured_output_mode
+        self.max_retries = max_retries
         self._request_lock = asyncio.Lock()
         self._last_request_at = 0.0
         if client is not None:
@@ -317,23 +318,32 @@ class OpenAICompatibleGroundingModel:
             if wait_s > 0:
                 await asyncio.sleep(wait_s)
             self._last_request_at = time.monotonic()
-        decision = await request_structured_output(
-            self._client,
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": content},
-            ],
-            schema=GroundingDecision,
-            schema_name=schema_name,
-            max_tokens=self.max_tokens,
-            temperature=0.1,
-            mode=self.structured_output_mode,
-            validation_retries=1,
-            validate=lambda decision: self._validate_decision(
-                decision, candidate, frames
-            ),
-        )
+        for attempt in range(min(self.max_retries, 2) + 1):
+            try:
+                decision = await request_structured_output(
+                    self._client,
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": content},
+                    ],
+                    schema=GroundingDecision,
+                    schema_name=schema_name,
+                    max_tokens=self.max_tokens,
+                    temperature=0.1,
+                    mode=self.structured_output_mode,
+                    validation_retries=1,
+                    validate=lambda decision: self._validate_decision(
+                        decision, candidate, frames
+                    ),
+                )
+                break
+            except Exception as error:
+                if getattr(error, "status_code", None) != 429 or attempt == min(
+                    self.max_retries, 2
+                ):
+                    raise
+                await asyncio.sleep(min(12.0, 2.0 * (2**attempt)))
         return self._clamp_boundary_rounding(decision, candidate)
 
     @staticmethod

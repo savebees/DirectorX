@@ -139,11 +139,17 @@ def test_director_delegates_and_narration_loads_storyboard_artifact(
         runtime,
         FootageAnalystAgent(UnusedIndexer()),
         artifacts_dir=tmp_path / "artifacts",
-        narration_agent=NarrationAgent(tts),
+        narration_agent=NarrationAgent(
+            tts,
+            min_voice_coverage=0.0,
+            max_voice_coverage=10.0,
+            auto_voice=False,
+        ),
     )
 
     result = asyncio.run(director.run_narration_task(_task(storyboard_path)))
 
+    assert result.status == "completed", result.summary
     manifest_path = tmp_path / "artifacts" / "narration" / "narration.json"
     manifest = NarrationManifest.model_validate_json(
         manifest_path.read_text(encoding="utf-8")
@@ -175,8 +181,12 @@ def test_longer_audio_is_measured_without_blocking(tmp_path: Path) -> None:
     runtime.delegate(AgentRole.DIRECTOR, task)
 
     result = asyncio.run(
-        NarrationAgent(tts).run_task(task, runtime, tmp_path / "artifacts")
+        NarrationAgent(tts, auto_voice=False).run_task(
+            task, runtime, tmp_path / "artifacts"
+        )
     )
+    assert result.status == "completed", result.summary
+    assert result.output_artifacts
 
     manifest = NarrationManifest.model_validate_json(
         (tmp_path / "artifacts" / "narration" / "narration.json").read_text(
@@ -492,3 +502,41 @@ def test_segment_cache_reuses_unchanged_narration_and_invalidates_changed_beats(
         "Passage one.",
         "Passage two changed.",
     }
+
+
+def test_edit_window_speedup_is_bounded_and_preserves_silent_beats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from directorx.core.models import NarrationSegment, SubtitleWordTiming
+
+    board = _storyboard()
+    board.beats[1].narration = ""
+    audio = tmp_path / "beat-1.wav"
+    audio.write_bytes(b"RIFF")
+    segment = NarrationSegment(
+        beat_id="beat-1",
+        text="The station should have been busy.",
+        audio_path=audio,
+        target_duration_s=5,
+        duration_s=5.3,
+        word_timings=[SubtitleWordTiming(text="test", start_s=0.5, end_s=1.0)],
+    )
+    agent = NarrationAgent(
+        FakeTTS({}), auto_voice=False, min_voice_coverage=0.45, max_voice_coverage=0.88
+    )
+    calls = []
+
+    def ffmpeg(args, **kwargs):
+        calls.append(args)
+        Path(args[-1]).write_bytes(b"RIFF")
+
+    monkeypatch.setattr("directorx.agents.narration.subprocess.run", ffmpeg)
+    monkeypatch.setattr(agent, "_probe_duration", lambda path: 4.92)
+    out = agent._fit_edit_windows([segment], board)
+    assert len(out) == 1
+    assert out[0].duration_s == 4.92
+    assert out[0].word_timings[0].end_s == pytest.approx(1.0 * 4.92 / 5.3)
+    assert len(calls) == 1 and "atempo=" in " ".join(calls[0])
+    segment.duration_s = 8.0
+    with pytest.raises(ValueError, match="unsafe"):
+        agent._fit_edit_windows([segment], board)

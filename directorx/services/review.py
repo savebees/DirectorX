@@ -129,6 +129,8 @@ class OpenAICompatibleReviewModel:
         self.model = model
         self.max_tokens = max_tokens
         self.structured_output_mode = structured_output_mode
+        self.validation_retries = 1
+        self.diagnostic_retries = 0
         if client is not None:
             self._client = client
             return
@@ -202,7 +204,7 @@ class OpenAICompatibleReviewModel:
             max_tokens=self.max_tokens,
             temperature=0.1,
             mode=self.structured_output_mode,
-            validation_retries=1,
+            validation_retries=self.validation_retries,
         )
 
     @staticmethod

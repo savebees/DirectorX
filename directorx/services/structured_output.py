@@ -101,11 +101,20 @@ async def request_structured_output(
             return result
         except (StructuredOutputError, ValidationError, ValueError) as error:
             previous_error = str(error)
+            rule_error: ValueError | None = None
+            if isinstance(error, ValidationError) and validate is not None:
+                try:
+                    parsed = schema.model_validate_json(previous_output)
+                    validate(parsed)
+                except ValueError as candidate_error:
+                    rule_error = candidate_error
             if attempt == validation_retries:
                 raise StructuredOutputError(
                     f"{schema_name} failed schema validation after "
-                    f"{validation_retries + 1} attempt(s): {previous_error}"
+                    f"{validation_retries + 1} attempt(s): "
+                    f"{rule_error or previous_error}"
                 ) from error
+            previous_error = str(rule_error or error)
 
     raise AssertionError("structured output retry loop did not return or raise")
 

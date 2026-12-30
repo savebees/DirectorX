@@ -46,6 +46,8 @@ class FixedScreenwriterModel:
         self.calls: list[str] = []
         self.received_summary: StorySummary | None = None
         self.received_evidence = None
+        self.voice_budget_s: list[float] | None = None
+        self.longest_beat_duration_s: float | None = None
 
     async def draft_screenplay(
         self,

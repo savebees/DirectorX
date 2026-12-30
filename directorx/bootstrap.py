@@ -90,9 +90,14 @@ def create_director(
             fallback_structured_output_mode=(
                 llm.screenwriter_fallback_structured_output_mode
             ),
-            narration_language=config.tts.language,
+            narration_language=config.tts.narration_writing_language,
+            max_title_duration_s=config.edit.max_title_duration_s,
         ),
         artifacts_dir=artifacts_dir,
+        breathing_room_s=config.edit.breathing_room_s,
+        max_title_duration_s=config.edit.max_title_duration_s,
+        min_voice_coverage=config.edit.min_voice_coverage,
+        max_voice_coverage=config.edit.max_voice_coverage,
     )
     render_width, render_height = config.render.dimensions
     subtitle_font_size = (
@@ -165,13 +170,21 @@ def create_narration_agent(config: AppConfig) -> NarrationAgent:
     return NarrationAgent(
         EdgeSpeechTTS(
             language=config.tts.language,
-            voice=config.tts.voice or "zh-CN-XiaoxiaoNeural",
+            voice=config.tts.voice
+            or next(
+                profile.voice_id
+                for profile in EdgeSpeechTTS(
+                    language=config.tts.language
+                ).voice_profiles()
+            ),
             rate=config.tts.rate or 185,
         ),
         min_voice_coverage=config.edit.min_voice_coverage,
         max_voice_coverage=config.edit.max_voice_coverage,
         breathing_room_s=config.edit.breathing_room_s,
         auto_voice=config.tts.voice is None,
+        max_freeze_per_clip_s=config.edit.max_freeze_per_clip_s,
+        max_title_duration_s=config.edit.max_title_duration_s,
     )
 
 
@@ -200,6 +213,9 @@ def create_grounding_agent(config: AppConfig) -> GroundingAgent:
         max_coarse_frames=grounding.max_coarse_frames,
         max_refine_frames=grounding.max_refine_frames,
         max_parallel=grounding.max_parallel,
+        breathing_room_s=config.edit.breathing_room_s,
+        max_freeze_per_clip_s=config.edit.max_freeze_per_clip_s,
+        max_title_duration_s=config.edit.max_title_duration_s,
     )
 
 
@@ -249,22 +265,26 @@ def create_review_agent(config: AppConfig) -> ReviewAgent:
         if config.review.deterministic_checks
         else None
     )
+    review_model = OpenAICompatibleReviewModel(
+        model=config.vlm.model,
+        base_url=config.vlm.base_url,
+        api_key_env=config.vlm.api_key_env,
+        max_tokens=config.vlm.max_tokens,
+        timeout_s=config.vlm.timeout_s,
+        max_retries=config.vlm.retries,
+        structured_output_mode=config.vlm.structured_output_mode,
+    )
+    if isinstance(review_model.diagnostic_retries, int):
+        review_model.diagnostic_retries = config.review.diagnostic_retries
     return ReviewAgent(
-        OpenAICompatibleReviewModel(
-            model=config.vlm.model,
-            base_url=config.vlm.base_url,
-            api_key_env=config.vlm.api_key_env,
-            max_tokens=config.vlm.max_tokens,
-            timeout_s=config.vlm.timeout_s,
-            max_retries=config.vlm.retries,
-            structured_output_mode=config.vlm.structured_output_mode,
-        ),
+        review_model,
         FFmpegReviewFrameExtractor(),
         artifacts_dir=config.resolve(config.paths.artifacts_dir),
         max_frames=config.review.max_frames,
         min_voice_coverage=config.edit.min_voice_coverage,
         max_voice_coverage=config.edit.max_voice_coverage,
         max_freeze_per_clip_s=config.edit.max_freeze_per_clip_s,
+        max_title_duration_s=config.edit.max_title_duration_s,
         quality_checker=quality_checker,
     )
 

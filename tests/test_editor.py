@@ -152,3 +152,26 @@ def test_editor_blocks_when_verified_footage_cannot_cover_voice(
 
     with pytest.raises(ValueError, match="verified footage"):
         EditorAgent().run(storyboard, grounding, narration, sound)
+
+
+def test_config_factory_uses_title_limit_for_long_show_and_narration_fit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLM_API_KEY", "test-only-not-a-secret")
+    monkeypatch.setenv("LLM_API_KEY", "test-only-not-a-secret")
+    from directorx.config import AppConfig
+
+    config = AppConfig.load(Path("config.toml"))
+    config.tts.language = "en-US"
+    from directorx.bootstrap import create_director
+    from directorx.services.providers import EdgeSpeechTTS
+
+    d = create_director(config, coordination_dir=tmp_path / "coord")
+    # Directory build must not test paid providers; only validate the wiring.
+    assert d.narration_agent.tts.language == "en-US"
+    assert d.narration_agent.tts.voice.startswith("en-US-")
+    assert d.screenwriter_agent.model.narration_language == "en"
+    assert d.screenwriter_agent.max_title_duration_s == config.edit.max_title_duration_s
+    assert d.editor_agent.max_title_duration_s == config.edit.max_title_duration_s
+    assert EdgeSpeechTTS(language="en-US").voice == "en-US-AriaNeural"

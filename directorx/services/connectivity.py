@@ -106,8 +106,7 @@ async def _probe_provider(
             # budget before producing visible text. Keep the diagnostic cheap.
             request["extra_body"] = {"thinking": {"type": "disabled"}}
         completion = await asyncio.wait_for(
-            client.chat.completions.create(**request),
-            timeout=timeout_s + 0.2,
+            client.chat.completions.create(**request), timeout=timeout_s + 0.2
         )
         choices = getattr(completion, "choices", None)
         if not choices:

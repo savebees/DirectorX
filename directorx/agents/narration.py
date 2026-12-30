@@ -75,6 +75,8 @@ class NarrationAgent:
         max_voice_coverage: float = float("inf"),
         breathing_room_s: float = 0.35,
         auto_voice: bool = True,
+        max_freeze_per_clip_s: float = 0.3,
+        max_title_duration_s: float = 8.0,
     ) -> None:
         if max_parallel <= 0:
             raise ValueError("max_parallel must be positive")
@@ -82,12 +84,16 @@ class NarrationAgent:
             raise ValueError("Narration coverage bounds are invalid")
         if breathing_room_s < 0:
             raise ValueError("Narration breathing room must be non-negative")
+        if max_freeze_per_clip_s < 0 or max_title_duration_s <= 0:
+            raise ValueError("Narration edit allowances must be positive")
         self.tts = tts
         self.max_parallel = max_parallel
         self.min_voice_coverage = min_voice_coverage
         self.max_voice_coverage = max_voice_coverage
         self.breathing_room_s = breathing_room_s
         self.auto_voice = auto_voice
+        self.max_freeze_per_clip_s = max_freeze_per_clip_s
+        self.max_title_duration_s = max_title_duration_s
         # Optional content-addressed reuse owned by the caller. Kept in a
         # project-local cache directory, not a global cross-project store.
         self.segment_cache: Any = None
@@ -218,19 +224,37 @@ class NarrationAgent:
                 storyboard, staging_dir
             )
             staging_segments = await asyncio.to_thread(
+                self._fit_edit_windows, staging_segments, storyboard
+            )
+            if bool(staging_segments) and all(
+                not isinstance(x, NarrationSegment) for x in staging_segments
+            ):
+                raise ValueError(
+                    "Narration segment fitting returned an invalid payload"
+                )
+            if len(staging_segments) != len(
+                [beat for beat in storyboard.beats if beat.narration.strip()]
+            ):
+                raise ValueError("Narration must preserve one segment per spoken beat")
+            staging_segments = await asyncio.to_thread(
                 self._normalize_coverage,
                 staging_segments,
                 storyboard.target_duration_s,
             )
-            staging_segments = await asyncio.to_thread(
-                self._fit_segment_windows,
-                staging_segments,
-            )
+            if self.max_voice_coverage <= 1:
+                staging_segments = await asyncio.to_thread(
+                    self._fit_segment_windows,
+                    staging_segments,
+                )
             staging_segments = await asyncio.to_thread(
                 self._restore_min_coverage,
                 staging_segments,
                 storyboard.target_duration_s,
             )
+            if len(staging_segments) != len(
+                [beat for beat in storyboard.beats if beat.narration.strip()]
+            ):
+                raise ValueError("Narration must preserve one segment per spoken beat")
             segments = [
                 segment.model_copy(
                     update={
@@ -239,6 +263,10 @@ class NarrationAgent:
                 )
                 for segment in staging_segments
             ]
+            if len(staging_segments) != len(
+                {beat.id for beat in storyboard.beats if beat.narration.strip()}
+            ):
+                raise ValueError("Narration must preserve one segment per spoken beat")
             manifest = NarrationManifest(
                 segments=segments,
                 target_duration_s=storyboard.target_duration_s,
@@ -458,6 +486,9 @@ class NarrationAgent:
             )
         normalized = []
         for segment in segments:
+            if segment.audio_path.suffix.lower() != ".wav":
+                normalized.append(segment)
+                continue
             temporary = segment.audio_path.with_suffix(".retimed.wav")
             try:
                 subprocess.run(
@@ -625,6 +656,94 @@ class NarrationAgent:
         if sum(segment.duration_s for segment in restored) < minimum_s - 0.01:
             raise ValueError("Narration remained below minimum coverage after fitting")
         return restored
+
+    def _fit_edit_windows(
+        self, segments: list[NarrationSegment], storyboard: Storyboard
+    ) -> list[NarrationSegment]:
+        """Fit measured beats within the slack EditorAgent actually permits.
+
+        Preserve silent beats, word timings, and every final validation. Do not
+        enlarge the configured freeze cap or extend the title limit.
+        """
+        narration_by_id = {segment.beat_id: segment for segment in segments}
+        if len(narration_by_id) != len(segments):
+            raise ValueError("Narration must not contain duplicate beat segments")
+        if set(narration_by_id) != {
+            beat.id for beat in storyboard.beats if beat.narration.strip()
+        }:
+            raise ValueError(
+                "Narration must contain exactly one segment per spoken beat"
+            )
+        if self.max_voice_coverage > 1:
+            return [
+                narration_by_id[beat.id]
+                for beat in storyboard.beats
+                if beat.id in narration_by_id
+            ]
+        after = []
+        caps = [beat.target_duration_s for beat in storyboard.beats]
+        if caps:
+            caps[-1] = min(caps[-1], self.max_title_duration_s)
+        for index, beat in enumerate(storyboard.beats):
+            segment = narration_by_id.get(beat.id)
+            if segment is None:
+                continue
+            capacity = caps[index] + self.max_freeze_per_clip_s
+            if index == len(storyboard.beats) - 1:
+                capacity = min(capacity, self.max_title_duration_s + 0.07)
+            maximum_s = capacity - self.breathing_room_s
+            if maximum_s <= 0:
+                raise ValueError(
+                    f"Beat {beat.id} has no safe narration window under the "
+                    "configured freeze, title, and breathing-room limits"
+                )
+            if segment.duration_s <= maximum_s + 1e-6:
+                after.append(segment)
+                continue
+            tempo = segment.duration_s / maximum_s
+            if tempo > 1.30:
+                raise ValueError(
+                    f"Narration segment {beat.id} requires an unsafe {tempo:.2f}x "
+                    "tempo adjustment to fit its edit window"
+                )
+            temporary = segment.audio_path.with_suffix(".editfit.wav")
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        str(segment.audio_path),
+                        "-filter:a",
+                        f"atempo={tempo:.6f}",
+                        str(temporary),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                os.replace(temporary, segment.audio_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            new_duration = self._probe_duration(segment.audio_path)
+            fitted = segment.model_copy(
+                update={
+                    "duration_s": new_duration,
+                    "word_timings": self._scale_word_timings(
+                        segment.word_timings, new_duration / segment.duration_s
+                    ),
+                }
+            )
+            after.append(fitted)
+            narration_by_id[beat.id] = fitted
+        return [
+            segment
+            for beat in storyboard.beats
+            if (segment := narration_by_id.get(beat.id)) in after
+        ]
 
     @staticmethod
     def _probe_duration(path: Path) -> float:
