@@ -1565,3 +1565,91 @@ def test_run_result_artifacts_reject_traversal_and_non_artifact_files(
             assert caught.value.code in {400, 404}
     finally:
         server.shutdown()
+
+
+def test_edit_preview_changes_nothing_and_derived_search_terms_follow_removed_source(
+    tmp_path: Path,
+) -> None:
+    from directorx.workbench import MediaWorkbench
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb, "harbor-edit")
+    wb.library._write_asset(asset)
+    wb.library.record_alias_provenance(asset.id, ["cobalt-ember", "remove-me"], "tags")
+    wb.library.record_alias_provenance(asset.id, ["hidden phrase"], "notes")
+    wb.library.record_alias_provenance(asset.id, ["independent-ai"], "ai")
+    wb.library.add_note_terms(
+        asset.id, ["cobalt-ember", "remove-me", "hidden phrase", "independent-ai"]
+    )
+    wb.patch_asset(
+        asset.id,
+        {
+            "title": "Harbor original",
+            "tags": ["cobalt-ember", "remove-me"],
+            "notes": ["hidden phrase", "keep this note"],
+        },
+    )
+    assert wb.search("remove-me")["hits"][0]["id"] == asset.id
+    preview = wb.edit_preview(
+        asset.id,
+        {"title": "New name", "tags": ["cobalt-ember"], "notes": ["keep this note"]},
+    )
+    assert preview["applied"] is False and preview["changed"] is True
+    assert preview["tags_removed"] == ["remove-me"] and preview["notes_removed"] == [
+        "hidden phrase"
+    ]
+    assert "remove-me" in preview["derived_terms_removed"]
+    assert wb.asset_detail(asset.id)["title"] == "Harbor original"
+    assert wb.search("remove-me")["hits"]
+    wb.patch_asset(
+        asset.id,
+        {"title": "New name", "tags": ["cobalt-ember"], "notes": ["keep this note"]},
+    )
+    assert wb.search("New name")["hits"][0]["id"] == asset.id
+    assert wb.search("remove-me")["hits"] == []
+    assert wb.search("hidden phrase")["hits"] == []
+    # An unowned derived alias is deliberately preserved rather than guessed.
+    wb.refresh()
+    assert wb.search("independent-ai")["hits"][0]["id"] == asset.id
+    assert wb.search("remove-me")["hits"] == []
+    assert wb.search("cobalt-ember")["hits"][0]["id"] == asset.id
+    assert wb.asset_detail(asset.id)["notes"] == ["keep this note"]
+
+
+def test_observation_removal_has_guarded_undo_without_overwriting_new_edits(
+    tmp_path: Path,
+) -> None:
+    from directorx.workbench import MediaWorkbench
+
+    wb = MediaWorkbench(tmp_path / "lib", background=False)
+    asset = _make_asset(wb, "obs-undo")
+    wb.library._write_asset(asset)
+    wb.patch_asset(asset.id, {"notes": ["freeform survives"], "tags": ["handmade"]})
+    for kind, value in (
+        ("label", "indigo-crane"),
+        ("description", "A stormy quay"),
+        ("scene", "blue harbor boat"),
+    ):
+        removed = wb.add_observation(asset.id, kind, value)
+        assert wb.search(value)["hits"]
+        detail = wb.delete_observation(asset.id, removed["observation"]["id"])
+        assert detail["id"] == asset.id and "freeform survives" in detail["notes"]
+        assert wb.search(value)["hits"] == []
+        assert wb.restore_observation(asset.id)["notes"] == detail["notes"] + (
+            []
+            if kind == "label"
+            else [
+                f"Human {'observation' if kind == 'description' else 'scene'}: {value}"
+            ]
+        )
+        assert wb.search(value)["hits"][0]["id"] == asset.id
+    assert "handmade" in wb.asset_detail(asset.id)["tags"]
+    # If a later edit makes the undo unsafe, it is refused instead of clobbering.
+    added = wb.add_observation(asset.id, "scene", "amber lantern")
+    wb.delete_observation(asset.id, added["observation"]["id"])
+    wb.patch_asset(asset.id, {"notes": ["newer manual edit"]})
+    with pytest.raises(ValueError, match="changed after removal"):
+        wb.restore_observation(asset.id)
+    assert wb.asset_detail(asset.id)["notes"][0] == "newer manual edit"
+    with pytest.raises(ValueError, match="changed after removal"):
+        wb.restore_observation(asset.id)

@@ -96,7 +96,159 @@ class MediaAnnotationOperations:
                 )
                 applied_count += 1
             self._collect_transcript_sidecar(asset)
+            if updated_tags != asset.tags:
+                added = sorted(set(updated_tags) - set(asset.tags))
+                if added:
+                    self.record_alias_provenance(asset.id, added, "tags")
+            if updated_notes != asset.notes:
+                added_notes = sorted(set(updated_notes) - set(asset.notes))
+                if added_notes:
+                    self.record_alias_provenance(asset.id, added_notes, "notes")
+            self.sync_alias_terms(asset.id)
         return applied_count
+
+    def record_alias_provenance(
+        self, asset_id: str, values: list[str], source: str
+    ) -> None:
+        """Remember which imported values may become derived search aliases."""
+        self.get(asset_id)
+        path = self._collection_dir(asset_id) / "aliases.json"
+        payload = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if not isinstance(payload, dict):
+            payload = {}
+        aliases = payload.get("aliases", [])
+        if not isinstance(aliases, list):
+            aliases = []
+        aliases = [item for item in aliases if isinstance(item, dict)]
+        for value in (str(item).strip() for item in values):
+            if value and not any(
+                item.get("value") == value and item.get("source") == source
+                for item in aliases
+            ):
+                aliases.append({"value": value, "source": source})
+        payload["aliases"] = aliases
+        directory = path.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+    def derived_aliases(self, asset_id: str) -> set[str]:
+        path = self._collection_dir(asset_id) / "aliases.json"
+        try:
+            payload = (
+                json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            )
+        except (OSError, json.JSONDecodeError):
+            return set()
+        values = payload.get("aliases", []) if isinstance(payload, dict) else []
+        return (
+            {
+                str(item.get("value", "")).casefold()
+                for item in values
+                if isinstance(item, dict)
+            }
+            if isinstance(values, list)
+            else set()
+        )
+
+    def sync_alias_terms(self, asset_id: str) -> None:
+        """Rebuild search aliases from owned inputs without editing human notes/tags."""
+        asset = self.get(asset_id)
+        path = self._collection_dir(asset_id) / "aliases.json"
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("aliases"), list
+        ):
+            return
+        active: list[str] = []
+        for record in payload["aliases"]:
+            if not isinstance(record, dict):
+                continue
+            value = str(record.get("value", ""))
+            source = record.get("source")
+            if source == "tags" and not any(
+                tag.casefold() == value.casefold() for tag in asset.tags
+            ):
+                continue
+            if source == "notes" and value not in asset.notes:
+                continue
+            if (
+                source == "subtitles"
+                and value.casefold() not in self._transcript_text(asset_id).casefold()
+            ):
+                continue
+            if source == "observations" and not any(
+                item["kind"] == "scene" and "Human scene: " + item["value"] == value
+                for item in self._ai_observations(asset_id)
+            ):
+                continue
+            # Other provenance (e.g. independent AI aliases) stays active.
+            terms = _split_terms(value)
+            if terms:
+                active.extend(terms)
+                active.append(value.strip())
+        terms_path = self._collection_dir(asset_id) / "note-terms.json"
+        if terms_path.is_file():
+            try:
+                existing = json.loads(terms_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                existing = []
+            if isinstance(existing, list):
+                # Subtitle words live in the transcript field. Keeping the
+                # same words in note_terms lets separate cues produce false
+                # single-field matches; legacy subtitle-only aliases are retired.
+                retired = {
+                    str(record.get("value", "")).casefold()
+                    for record in payload["aliases"]
+                    if isinstance(record, dict) and record.get("source") == "subtitles"
+                }
+                # One note/tag owns an exact alias entry, not every token that
+                # happens to share its wording. Keep independently recorded
+                # aliases; remove only the full phrase that lost its source.
+                gone_values = {
+                    str(record.get("value", "")).casefold()
+                    for record in payload["aliases"]
+                    if isinstance(record, dict)
+                    and record.get("source") in {"tags", "notes"}
+                    and not (
+                        record.get("source") == "tags"
+                        and any(
+                            tag.casefold() == str(record.get("value", "")).casefold()
+                            for tag in asset.tags
+                        )
+                    )
+                    and not (
+                        record.get("source") == "notes"
+                        and record.get("value") in asset.notes
+                    )
+                }
+                active_text = " ".join(active).casefold()
+                kept = [
+                    term
+                    for term in existing
+                    if str(term).casefold() not in retired
+                    and (
+                        str(term).casefold() not in gone_values
+                        or str(term).casefold() in active_text
+                    )
+                ]
+                active = sorted(set(active) | {str(term) for term in kept})
+        terms_path.write_text(
+            json.dumps(
+                sorted({term.casefold() for term in active}),
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self._reindex_fts(asset_id)
 
     def _collect_transcript_sidecar(self, asset: MediaAsset) -> list[str]:
         """Import all currently readable sidecars for one cataloged media.
@@ -163,6 +315,26 @@ class MediaAnnotationOperations:
                 encoding="utf-8",
             )
         self._collect_transcript_sidecar(asset)
+        if (self._collection_dir(asset.id) / "aliases.json").is_file():
+            # Drop legacy subtitle word aliases; transcripts remain the single
+            # source of truth, including single-word searches.
+            aliases_path = self._collection_dir(asset.id) / "aliases.json"
+            try:
+                aliases = json.loads(aliases_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                aliases = {}
+            if isinstance(aliases, dict) and isinstance(aliases.get("aliases"), list):
+                aliases["aliases"] = [
+                    item
+                    for item in aliases["aliases"]
+                    if not (
+                        isinstance(item, dict) and item.get("source") == "subtitles"
+                    )
+                ]
+                aliases_path.write_text(
+                    json.dumps(aliases, ensure_ascii=False) + "\n", encoding="utf-8"
+                )
+            self.sync_alias_terms(asset.id)
 
     def _append_transcript(
         self,
@@ -190,6 +362,10 @@ class MediaAnnotationOperations:
             else []
         )
         if line in lines:
+            if (self._collection_dir(asset_id) / "aliases.json").is_file() and (
+                source.lower().endswith((".srt", ".vtt")) or cues is not None
+            ):
+                self.sync_alias_terms(asset_id)
             return False
         # Reimporting a revised SRT/VTT replaces the old parsed cues for the
         # same attached source rather than appending the obsolete text again.
@@ -218,7 +394,30 @@ class MediaAnnotationOperations:
                 stream.write(text.strip() + "\n")
         if source.lower().endswith((".srt", ".vtt")) or cues is not None:
             self._recache_subtitle_cues(asset_id)
-        self._reindex_fts(asset_id)
+        if (self._collection_dir(asset_id) / "aliases.json").is_file():
+            # Index subtitle text as visible evidence, not as independent
+            # aliases. This prevents separate cues' terms combining into a
+            # false note-term hit after import or revision.
+            aliases_path = self._collection_dir(asset_id) / "aliases.json"
+            try:
+                aliases = json.loads(aliases_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                aliases = {}
+            if isinstance(aliases, dict) and isinstance(aliases.get("aliases"), list):
+                kept = [
+                    item
+                    for item in aliases["aliases"]
+                    if not (
+                        isinstance(item, dict) and item.get("source") == "subtitles"
+                    )
+                ]
+                aliases["aliases"] = kept
+                aliases_path.write_text(
+                    json.dumps(aliases, ensure_ascii=False) + "\n", encoding="utf-8"
+                )
+            self.sync_alias_terms(asset_id)
+        else:
+            self._reindex_fts(asset_id)
         return True
 
     def associate_subtitle(

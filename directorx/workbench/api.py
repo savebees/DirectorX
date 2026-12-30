@@ -335,6 +335,142 @@ class MediaWorkbench:
             caption=str(payload.get("caption") or ""),
         )
 
+    def edit_preview(self, asset_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Show concrete catalog/search effects without changing the library."""
+        asset = self.library.get(asset_id)
+        if set(payload) - {"title", "tags", "notes"}:
+            raise ValueError("Only title, tags and notes can be edited here")
+        tags = payload.get("tags", asset.tags)
+        notes = payload.get("notes", asset.notes)
+        if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+            raise ValueError("tags must be a list of labels")
+        if not isinstance(notes, list) or any(
+            not isinstance(note, str) for note in notes
+        ):
+            raise ValueError("notes must be a list of text entries")
+        generated = [
+            (
+                "Human observation: "
+                if item["kind"] == "description"
+                else "Human scene: "
+            )
+            + item["value"]
+            for item in self.library._ai_observations(asset.id)
+            if item["kind"] in {"description", "scene"}
+        ]
+        kept = [note for note in asset.notes if note in generated]
+        old_tags, new_tags = (
+            {tag.casefold() for tag in asset.tags},
+            {tag.casefold() for tag in tags},
+        )
+        added = [tag for tag in tags if tag.casefold() not in old_tags]
+        removed = [tag for tag in asset.tags if tag.casefold() not in new_tags]
+        added_notes = [
+            note for note in notes if note.strip() and note.strip() not in asset.notes
+        ]
+        removed_notes = [
+            note for note in asset.notes if note not in notes and note not in generated
+        ]
+        protected_note_terms = self.library._read_collection(asset.id).note_terms
+        remaining = " ".join((*tags, *notes, *kept)).casefold()
+        removed_terms = [
+            term
+            for term in protected_note_terms
+            if term.casefold() in " ".join((*removed, *removed_notes)).casefold()
+            and term.casefold() not in remaining
+        ]
+        title = payload.get("title", asset.title)
+        changed = bool(
+            added
+            or removed
+            or added_notes
+            or removed_notes
+            or any(note.strip() not in asset.notes for note in notes)
+            or title != asset.title
+        )
+        return {
+            "asset_id": asset.id,
+            "title": title,
+            "tags_added": added,
+            "tags_removed": removed,
+            "notes_added": added_notes,
+            "notes_removed": removed_notes,
+            "derived_terms_removed": removed_terms,
+            "protected_observation_notes_kept": len(kept),
+            "changed": changed,
+            "applied": False,
+        }
+
+    def restore_observation(self, asset_id: str) -> dict[str, Any]:
+        """Undo the latest observation removal if affected fields are unchanged."""
+        path = self.library._collection_dir(asset_id) / "undo.json"
+        try:
+            entries = (
+                json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+            )
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError("The undo record could not be read") from exc
+        if (
+            not isinstance(entries, list)
+            or not entries
+            or not isinstance(entries[-1], dict)
+            or entries[-1].get("entry") != "observation"
+            or entries[-1].get("kind") not in {"label", "description", "scene"}
+        ):
+            raise ValueError("There is no observation removal to undo for this asset")
+        item = entries[-1]
+        with self._mutation_lock:
+            asset = self.library.get(asset_id)
+            if asset.tags != item.get("tags_after") or asset.notes != item.get(
+                "notes_after"
+            ):
+                raise ValueError(
+                    "Tags or notes changed after removal; "
+                    "undo would overwrite newer work"
+                )
+            if any(
+                obs["kind"] == item["kind"] and obs["value"] == item["value"]
+                for obs in self.library._ai_observations(asset_id)
+            ):
+                raise ValueError("That observation already exists on this asset")
+            with self.library._ai_db() as db:
+                db.execute(
+                    "INSERT INTO human_observations"
+                    "(asset_id, kind, value, created_at) VALUES (?,?,?,?)",
+                    (
+                        asset_id,
+                        item["kind"],
+                        item["value"],
+                        item.get("created_at") or self.library._now(),
+                    ),
+                )
+            if item["kind"] == "label":
+                self.library.edit(asset_id, add_tags=[item["value"]])
+            elif item["kind"] == "description":
+                self.library.edit(
+                    asset_id, add_notes=[f"Human observation: {item['value']}"]
+                )
+            elif item["kind"] == "scene":
+                self.library.record_alias_provenance(
+                    asset_id, [f"Human scene: {item['value']}"], "observations"
+                )
+                self.library.edit(asset_id, add_notes=[f"Human scene: {item['value']}"])
+                terms_path = self.library._collection_dir(asset_id) / "note-terms.json"
+                terms = sorted(
+                    set(item.get("note_terms_before", []))
+                    | set(self.library._read_collection(asset_id).note_terms)
+                )
+                terms_path.write_text(
+                    json.dumps(terms, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            self.library.sync_alias_terms(asset_id)
+        path.write_text(
+            json.dumps(entries[:-1], ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        self._tag_cache = None
+        return self.asset_detail(asset_id)
+
     def patch_asset(self, asset_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         asset = self.library.get(asset_id)
         allowed = {"title", "tags", "notes"}
@@ -967,6 +1103,17 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return
             if len(parts) == 5 and parts[3] == "observations" and method == "DELETE":
                 self._json({"asset": wb.delete_observation(asset_id, int(parts[4]))})
+                return
+            if (
+                len(parts) == 5
+                and parts[3] == "undo"
+                and parts[4] == "observation"
+                and method == "POST"
+            ):
+                self._json(wb.restore_observation(asset_id))
+                return
+            if len(parts) == 4 and parts[3] == "edit-preview" and method == "POST":
+                self._json(wb.edit_preview(asset_id, self._body()))
                 return
             if len(parts) == 4 and parts[3] == "analyze" and method == "POST":
                 self._json(wb.queue(asset_ids=[asset_id]))

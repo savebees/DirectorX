@@ -242,6 +242,9 @@ class MediaAIOperations:
         elif kind == "description":
             self.edit(asset_id, add_notes=[f"Human observation: {cleaned}"])
         elif kind == "scene":
+            self.record_alias_provenance(
+                asset_id, [f"Human scene: {cleaned}"], "observations"
+            )
             self.add_note_terms(asset_id, _split_terms(cleaned))
             self.edit(asset_id, add_notes=[f"Human scene: {cleaned}"])
         self._reindex_fts(asset_id)
@@ -257,6 +260,11 @@ class MediaAIOperations:
             if row is None:
                 raise KeyError(f"Unknown observation {observation_id}")
             db.execute("DELETE FROM human_observations WHERE id=?", (observation_id,))
+            # Keep the removed observation and the exact small mutations made
+            # below for one-step, guarded undo. IDs are never silently reinserted.
+            snapshot = dict(row)
+            snapshot["note_terms_before"] = self._read_collection(asset_id).note_terms
+            snapshot["asset_id"] = asset_id
         # Only derived annotations are removed. Do not replace the entire note
         # or tag collection: the user may have edited it since the observation
         # was created. Lookalike text from someone else is left unmodified.
@@ -281,8 +289,33 @@ class MediaAIOperations:
             if marker in asset.notes:
                 self.edit(asset_id, notes=[n for n in asset.notes if n != marker])
             if row["kind"] == "scene":
-                self._remove_orphan_note_terms(asset_id, _split_terms(row["value"]))
+                self._remove_orphan_note_terms(
+                    asset_id,
+                    [*_split_terms(row["value"]), "Human scene: " + row["value"]],
+                )
         self._reindex_fts(asset_id)
+        import json as _json
+
+        path = self._collection_dir(asset_id) / "undo.json"
+        previous = []
+        if path.is_file():
+            try:
+                loaded = _json.loads(path.read_text(encoding="utf-8"))
+                previous = loaded if isinstance(loaded, list) else []
+            except (_json.JSONDecodeError, OSError):
+                previous = []
+        previous.append(
+            {
+                **snapshot,
+                "entry": "observation",
+                "tags_after": self.get(asset_id).tags,
+                "notes_after": self.get(asset_id).notes,
+            }
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            _json.dumps(previous[-50:], ensure_ascii=False) + "\n", encoding="utf-8"
+        )
 
     def _remove_orphan_note_terms(self, asset_id: str, candidates: list[str]) -> None:
         """Drop only terms no remaining description, note or transcript needs."""
@@ -308,7 +341,7 @@ class MediaAIOperations:
         keep: list[str] = []
         for term in current:
             key = str(term).casefold()
-            if key not in candidates:
+            if key not in {str(candidate).casefold() for candidate in candidates}:
                 keep.append(term)
                 continue
             if key in " ".join(remaining_notes).casefold():
@@ -501,6 +534,9 @@ class MediaAIOperations:
         # claiming original human tags changed or rewriting source files.
         search_terms = sorted(set(context_terms) | set(annotations.transcript_terms))
         if search_terms:
+            for kind, values in (("tags", sidecar_tags), ("notes", sidecar_notes)):
+                if values:
+                    library.record_alias_provenance(asset.id, values, kind)
             library.add_note_terms(asset.id, search_terms)
         observation_file.write_text(
             json.dumps(

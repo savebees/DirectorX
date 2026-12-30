@@ -699,3 +699,33 @@ def test_refresh_rebuilds_old_ai_note_terms_without_inventing_human_notes_or_tag
     assert library.search("old phrase")[0].asset.id == asset.id
     library.apply_schema()
     assert library.get(asset.id).notes == [] and library.get(asset.id).tags == []
+
+
+def test_library_edits_remove_retired_alias_but_keep_unowned_aliases(
+    tmp_path: Path,
+) -> None:
+    library = MediaLibrary(tmp_path / "media")
+    _video(library.root / "videos" / "shot.mp4")
+    asset = library.scan()[0]
+    library.record_alias_provenance(asset.id, ["retired-tag"], "tags")
+    library.record_alias_provenance(asset.id, ["removed sentence words"], "notes")
+    library.add_note_terms(
+        asset.id, ["retired-tag", "removed sentence words", "independent-a"]
+    )
+    edited = library.edit(
+        asset.id, add_tags=["retired-tag"], add_notes=["removed sentence words"]
+    )
+    assert library.search("retired-tag")[0].asset.id == edited.id
+    library.sync_alias_terms(asset.id)
+    assert "retired-tag" in library._read_collection(asset.id).note_terms
+    assert "removed sentence words" in library._read_collection(asset.id).note_terms
+    edited = library.edit(asset.id, tags=[], notes=["survivor"])
+    assert "retired-tag" not in library._read_collection(asset.id).note_terms
+    assert "removed sentence words" not in library._read_collection(asset.id).note_terms
+    assert "independent-a" in library._read_collection(asset.id).note_terms
+    assert library.search("retired-tag") == []
+    assert library.search("independent-a")[0].asset.id == edited.id
+    assert edited.notes == ["survivor"]
+    library.refresh()
+    assert "independent-a" in library._read_collection(asset.id).note_terms
+    assert "retired-tag" not in library._read_collection(asset.id).note_terms

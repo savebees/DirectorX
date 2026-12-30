@@ -676,6 +676,8 @@ class MediaIngestOperations:
             }
         )
         self._write_asset(updated)
+        if (self._collection_dir(asset_id) / "aliases.json").is_file():
+            self.sync_alias_terms(asset_id)
         return updated
 
     def refresh(self) -> list[MediaAsset]:
@@ -689,6 +691,7 @@ class MediaIngestOperations:
         for asset in assets:
             if asset.status == "available":
                 self._reconcile_sidecars(asset)
+                self.sync_alias_terms(asset.id)
             self._rebuild_asset_index(asset.id)
         return assets
 
